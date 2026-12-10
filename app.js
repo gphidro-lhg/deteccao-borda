@@ -795,6 +795,10 @@
     lastZipBlob: null,
     roi: null,
     s2Scenes: [],
+    s2Tiles: [],
+    s2ActiveTile: "ALL",
+    s2NSamples: 0,
+    s2RecommendedCover: null,
     selectedSceneIds: new Set(),
     isDownloadingS2: false,
   };
@@ -839,6 +843,12 @@
   const elS2ScenesCard = document.getElementById("s2-scenes-card");
   const elS2ScenesCount = document.getElementById("s2-scenes-count");
   const elS2DownloadSelectedBtn = document.getElementById("s2-download-selected-btn");
+  const elS2CoverageBar = document.getElementById("s2-coverage-bar");
+  const elS2CoverageText = document.getElementById("s2-coverage-text");
+  const elS2SelectedCoverageBadge = document.getElementById("s2-selected-coverage-badge");
+  const elS2SelectCoverBtn = document.getElementById("s2-select-cover-btn");
+  const elS2ClearSelectionBtn = document.getElementById("s2-clear-selection-btn");
+  const elS2TileFilters = document.getElementById("s2-tile-filters");
   const elS2DlProgressWrap = document.getElementById("s2-dl-progress-wrap");
   const elS2DlProgressFill = document.getElementById("s2-dl-progress-fill");
   const elS2DlProgressLabel = document.getElementById("s2-dl-progress-label");
@@ -1103,6 +1113,109 @@
     elS2DownloadSelectedBtn.disabled = state.isDownloadingS2 || n === 0;
     elS2DownloadSelectedBtn.textContent =
       n > 0 ? `Baixar e Importar Selecionadas (${n})` : "Baixar e Importar Selecionadas";
+
+    const selectedScenes = state.s2Scenes.filter((s) => state.selectedSceneIds.has(s.id));
+    const unionPct =
+      global.SentinelDownloader && state.s2NSamples > 0
+        ? global.SentinelDownloader.computeUnionCoveragePct(selectedScenes, state.s2NSamples)
+        : n > 0
+        ? Math.min(100, selectedScenes.reduce((acc, s) => Math.max(acc, s.coveragePct || 0), 0))
+        : 0;
+
+    elS2SelectedCoverageBadge.textContent = `Cobertura selecionada: ${unionPct.toFixed(1)}%`;
+    elS2SelectedCoverageBadge.className =
+      "s2-badge " + (unionPct >= 99 ? "good" : unionPct > 0 ? "warn" : "");
+
+    elS2ClearSelectionBtn.classList.toggle("hidden", n === 0 || state.isDownloadingS2);
+
+    // Atualizar marcação visual dos cartões visíveis
+    elS2ScenesList.querySelectorAll(".s2-scene-card").forEach((card) => {
+      const sid = card.dataset.sceneId;
+      card.classList.toggle("selected", Boolean(sid && state.selectedSceneIds.has(sid)));
+    });
+
+    // Atualizar indicadores de tiles com cena selecionada
+    const selectedTiles = new Set(selectedScenes.map((s) => s.mgrsTile));
+    elS2TileFilters.querySelectorAll(".tile-pill[data-tile]").forEach((pill) => {
+      const t = pill.dataset.tile;
+      if (t === "ALL") return;
+      const isCovered = selectedTiles.has(t);
+      pill.classList.toggle("covered", isCovered);
+      const baseLabel = pill.dataset.baseLabel || t;
+      pill.textContent = isCovered ? `${baseLabel} ✓` : baseLabel;
+    });
+  }
+
+  function renderCoverageBar() {
+    if (!state.s2Scenes.length) {
+      elS2CoverageBar.classList.add("hidden");
+      return;
+    }
+    elS2CoverageBar.classList.remove("hidden");
+
+    const rec = state.s2RecommendedCover;
+    const allTiles = state.s2Tiles.map((t) => t.tile);
+
+    if (rec && rec.scenes.length > 0) {
+      const reqTiles = rec.requiredTiles;
+      let html = "";
+      if (reqTiles.length <= 1 && rec.achievedPct >= 99) {
+        html = `Polígono coberto por <strong>1 tile (${escapeHtml(reqTiles[0])})</strong> (${rec.achievedPct.toFixed(1)}% da área).`;
+        if (allTiles.length > 1) {
+          html += ` Outros tiles adjacentes detectados: ${escapeHtml(allTiles.join(", "))}.`;
+        }
+      } else {
+        html =
+          `Polígono abrange múltiplos tiles (<strong>${escapeHtml(reqTiles.join(", "))}</strong>) — ` +
+          `são necessárias <strong>${rec.scenes.length} cena(s)</strong> para cobrir <strong>${rec.achievedPct.toFixed(1)}%</strong> da área.`;
+      }
+      if (rec.maxAchievablePct < 99) {
+        html +=
+          `<span class="coverage-warn-note">Atenção: as cenas encontradas cobrem no máximo ${rec.maxAchievablePct.toFixed(1)}% do polígono. Amplie o período ou aumente a cobertura máxima de nuvens se precisar de 100%.</span>`;
+      }
+      elS2CoverageText.innerHTML = html;
+
+      elS2SelectCoverBtn.disabled = false;
+      elS2SelectCoverBtn.textContent =
+        rec.achievedPct >= 99
+          ? `Selecionar cobertura completa (${rec.scenes.length} ${rec.scenes.length === 1 ? "cena" : "cenas"})`
+          : `Selecionar melhor cobertura (${rec.achievedPct.toFixed(1)}%)`;
+    } else {
+      elS2CoverageText.textContent = `Tiles detectados: ${allTiles.join(", ")}.`;
+      elS2SelectCoverBtn.disabled = true;
+    }
+
+    // Renderizar pílulas de filtro por tile MGRS
+    elS2TileFilters.innerHTML = "";
+    const allPill = document.createElement("button");
+    allPill.type = "button";
+    allPill.className = "tile-pill" + (state.s2ActiveTile === "ALL" ? " active" : "");
+    allPill.dataset.tile = "ALL";
+    allPill.textContent = `Todos os tiles (${state.s2Scenes.length})`;
+    allPill.addEventListener("click", () => {
+      state.s2ActiveTile = "ALL";
+      renderCoverageBar();
+      renderSceneCards();
+    });
+    elS2TileFilters.appendChild(allPill);
+
+    for (const tInfo of state.s2Tiles) {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "tile-pill" + (state.s2ActiveTile === tInfo.tile ? " active" : "");
+      pill.dataset.tile = tInfo.tile;
+      const baseLabel = `${tInfo.tile} (${tInfo.count} · até ${tInfo.maxCoveragePct.toFixed(0)}%)`;
+      pill.dataset.baseLabel = baseLabel;
+      pill.textContent = baseLabel;
+      pill.addEventListener("click", () => {
+        state.s2ActiveTile = tInfo.tile;
+        renderCoverageBar();
+        renderSceneCards();
+      });
+      elS2TileFilters.appendChild(pill);
+    }
+
+    updateSelectedScenesBtn();
   }
 
   async function downloadAndImportScenes(scenesToDownload) {
@@ -1173,13 +1286,80 @@
     }
   }
 
+  function getVisibleScenes() {
+    const MAX_CARDS = 48;
+    const isSel = (s) => state.selectedSceneIds.has(s.id);
+
+    if (state.s2ActiveTile !== "ALL") {
+      const ofTile = state.s2Scenes.filter((s) => s.mgrsTile === state.s2ActiveTile);
+      const selected = ofTile.filter(isSel);
+      const others = ofTile.filter((s) => !isSel(s));
+      const combined = [...selected, ...others];
+      return {
+        list: combined.slice(0, MAX_CARDS),
+        truncatedCount: Math.max(0, combined.length - MAX_CARDS),
+      };
+    }
+
+    const pickedIds = new Set();
+    const list = [];
+
+    // 1. Cenas atualmente selecionadas aparecem primeiro
+    for (const s of state.s2Scenes) {
+      if (isSel(s) && list.length < MAX_CARDS) {
+        list.push(s);
+        pickedIds.add(s.id);
+      }
+    }
+
+    // 2. Intercalar até 8 melhores cenas de cada tile para garantir visibilidade de todos os tiles
+    const perTileBuckets = state.s2Tiles.map((t) =>
+      state.s2Scenes.filter((s) => s.mgrsTile === t.tile && !pickedIds.has(s.id)).slice(0, 8)
+    );
+    let round = 0;
+    while (list.length < MAX_CARDS) {
+      let addedAny = false;
+      for (const bucket of perTileBuckets) {
+        if (round < bucket.length && list.length < MAX_CARDS) {
+          list.push(bucket[round]);
+          pickedIds.add(bucket[round].id);
+          addedAny = true;
+        }
+      }
+      if (!addedAny) break;
+      round++;
+    }
+
+    // 3. Preencher vagas restantes até MAX_CARDS se ainda houver cenas
+    if (list.length < MAX_CARDS) {
+      for (const s of state.s2Scenes) {
+        if (!pickedIds.has(s.id) && list.length < MAX_CARDS) {
+          list.push(s);
+          pickedIds.add(s.id);
+        }
+      }
+    }
+
+    return {
+      list,
+      truncatedCount: Math.max(0, state.s2Scenes.length - list.length),
+    };
+  }
+
   function renderSceneCards() {
     elS2ScenesList.innerHTML = "";
-    elS2ScenesCount.textContent = `${state.s2Scenes.length} cena(s) encontrada(s) — ordenadas por menor cobertura de nuvens`;
+    const tileLabel =
+      state.s2ActiveTile === "ALL"
+        ? `${state.s2Tiles.length} tile(s) MGRS`
+        : `tile ${state.s2ActiveTile}`;
+    elS2ScenesCount.textContent = `${state.s2Scenes.length} cena(s) encontrada(s) em ${tileLabel} — ordenadas por menor cobertura de nuvens`;
 
-    for (const scene of state.s2Scenes) {
+    const { list: visibleScenes, truncatedCount } = getVisibleScenes();
+
+    for (const scene of visibleScenes) {
       const card = document.createElement("article");
-      card.className = "s2-scene-card";
+      card.className = "s2-scene-card" + (state.selectedSceneIds.has(scene.id) ? " selected" : "");
+      card.dataset.sceneId = scene.id;
 
       const thumbWrap = document.createElement("div");
       thumbWrap.className = "s2-thumb-wrap";
@@ -1253,6 +1433,7 @@
       dlBtn.type = "button";
       dlBtn.className = "s2-dl-btn";
       dlBtn.textContent = "Baixar e Importar (.tif)";
+      dlBtn.disabled = state.isDownloadingS2;
       dlBtn.addEventListener("click", () => downloadAndImportScenes([scene]));
 
       meta.appendChild(dateRow);
@@ -1264,39 +1445,69 @@
       elS2ScenesList.appendChild(card);
     }
 
+    if (truncatedCount > 0) {
+      const note = document.createElement("div");
+      note.className = "scenes-trunc-note";
+      note.textContent =
+        state.s2ActiveTile === "ALL"
+          ? `Exibindo ${visibleScenes.length} cenas (priorizando cobertura de cada tile). Clique em um tile específico acima para ver mais ${truncatedCount} cena(s).`
+          : `Exibindo as ${visibleScenes.length} cenas com menor nebulosidade deste tile (${truncatedCount} ocultas).`;
+      elS2ScenesList.appendChild(note);
+    }
+
     updateSelectedScenesBtn();
   }
+
+  elS2SelectCoverBtn.addEventListener("click", () => {
+    if (!state.s2RecommendedCover || !state.s2RecommendedCover.sceneIds.length) return;
+    state.selectedSceneIds = new Set(state.s2RecommendedCover.sceneIds);
+    state.s2ActiveTile = "ALL";
+    renderCoverageBar();
+    renderSceneCards();
+  });
+
+  elS2ClearSelectionBtn.addEventListener("click", () => {
+    state.selectedSceneIds.clear();
+    renderCoverageBar();
+    renderSceneCards();
+  });
 
   elS2SearchBtn.addEventListener("click", async () => {
     if (!state.roi || !global.SentinelDownloader) return;
     elS2SearchBtn.disabled = true;
     elS2SearchStatus.classList.remove("hidden");
     elS2SearchStatus.className = "status-box info";
-    elS2SearchStatus.textContent = "Consultando catálogo Sentinel-2 L2A...";
+    elS2SearchStatus.textContent = "Consultando catálogo Sentinel-2 L2A e analisando tiles sobre o polígono...";
     elS2DlStatus.classList.add("hidden");
     elS2DlProgressWrap.classList.add("hidden");
 
     try {
-      const scenes = await global.SentinelDownloader.searchSentinel2Scenes({
+      const result = await global.SentinelDownloader.searchSentinel2Scenes({
+        roi: state.roi,
         bbox: state.roi.bbox,
         startDate: elS2DateStart.value,
         endDate: elS2DateEnd.value,
         maxCloud: parseFloat(elS2MaxCloud.value),
-        limit: 30,
       });
 
-      state.s2Scenes = scenes;
+      state.s2Scenes = result.scenes || [];
+      state.s2Tiles = result.tiles || [];
+      state.s2NSamples = result.nSamples || 0;
+      state.s2RecommendedCover = result.recommendedCover || null;
+      state.s2ActiveTile = "ALL";
       state.selectedSceneIds.clear();
 
-      if (scenes.length === 0) {
+      if (state.s2Scenes.length === 0) {
         elS2ScenesCard.classList.add("hidden");
+        elS2CoverageBar.classList.add("hidden");
         elS2SearchStatus.className = "status-box warn";
         elS2SearchStatus.textContent =
-          "Nenhuma cena Sentinel-2 L2A encontrada com esses filtros. Tente ampliar o período ou aumentar a cobertura máxima de nuvens.";
+          "Nenhuma cena Sentinel-2 L2A encontrada sobre o polígono com esses filtros. Tente ampliar o período ou aumentar a cobertura máxima de nuvens.";
       } else {
         elS2SearchStatus.className = "status-box ok";
-        elS2SearchStatus.textContent = `${scenes.length} cena(s) encontrada(s). Escolha uma cena ao lado para baixar e importar automaticamente.`;
+        elS2SearchStatus.textContent = `${state.s2Scenes.length} cena(s) encontrada(s) em ${state.s2Tiles.length} tile(s) MGRS. Use o painel abaixo para baixar uma cena ou selecionar a cobertura completa.`;
         elS2ScenesCard.classList.remove("hidden");
+        renderCoverageBar();
         renderSceneCards();
       }
     } catch (err) {

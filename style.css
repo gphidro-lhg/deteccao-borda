@@ -561,13 +561,107 @@ main.container {
   color: var(--muted);
 }
 
+.coverage-bar {
+  background: #f8fbfe;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+
+.coverage-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.coverage-text {
+  font-size: 0.85rem;
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.coverage-warn-note {
+  display: block;
+  margin-top: 3px;
+  font-size: 0.79rem;
+  color: var(--warn-text);
+}
+
+.coverage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-sm {
+  padding: 7px 12px;
+  font-size: 0.82rem;
+}
+
+.tile-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.tile-pill {
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--text);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.tile-pill:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.tile-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.tile-pill.covered {
+  border-color: #10b981;
+}
+
+.tile-pill.covered:not(.active) {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.scenes-trunc-note {
+  grid-column: 1 / -1;
+  font-size: 0.8rem;
+  color: var(--muted);
+  text-align: center;
+  padding: 8px;
+  background: #f8fafc;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+}
+
 .s2-scenes-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
   gap: 14px;
-  max-height: 460px;
+  max-height: 500px;
   overflow-y: auto;
-  padding-right: 4px;
+  padding: 2px 4px 4px 2px;
   margin-top: 10px;
 }
 
@@ -584,6 +678,11 @@ main.container {
 .s2-scene-card:hover {
   border-color: var(--primary);
   box-shadow: 0 3px 10px rgba(20, 77, 122, 0.12);
+}
+
+.s2-scene-card.selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(20, 77, 122, 0.22);
 }
 
 .s2-thumb-wrap {

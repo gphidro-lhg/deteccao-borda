@@ -241,6 +241,274 @@
     return summarizeRoi(polygons, file.name);
   }
 
+  function pointInRingWgs(pt, ring) {
+    const x = pt[0];
+    const y = pt[1];
+    let inside = false;
+    for (let i = 0; i < ring.length - 1; i++) {
+      const x1 = ring[i][0];
+      const y1 = ring[i][1];
+      const x2 = ring[i + 1][0];
+      const y2 = ring[i + 1][1];
+      const intersect = (y1 > y) !== (y2 > y) && x < ((x2 - x1) * (y - y1)) / (y2 - y1) + x1;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function pointInPolygonsWgs(pt, polygons) {
+    if (!Array.isArray(polygons)) return false;
+    for (const poly of polygons) {
+      if (!poly || !poly.outer) continue;
+      if (pointInRingWgs(pt, poly.outer)) {
+        let inHole = false;
+        if (Array.isArray(poly.holes)) {
+          for (const h of poly.holes) {
+            if (pointInRingWgs(pt, h)) {
+              inHole = true;
+              break;
+            }
+          }
+        }
+        if (!inHole) return true;
+      }
+    }
+    return false;
+  }
+
+  function buildRoiSamplePoints(roi, gridRes = 44) {
+    const bbox = roi.bbox;
+    const minLon = bbox[0];
+    const minLat = bbox[1];
+    const maxLon = bbox[2];
+    const maxLat = bbox[3];
+    const dLon = maxLon - minLon;
+    const dLat = maxLat - minLat;
+
+    const pts = [];
+    for (let r = 0; r < gridRes; r++) {
+      const lat = minLat + ((r + 0.5) / gridRes) * dLat;
+      for (let c = 0; c < gridRes; c++) {
+        const lon = minLon + ((c + 0.5) / gridRes) * dLon;
+        const pt = [lon, lat];
+        if (pointInPolygonsWgs(pt, roi.polygons)) {
+          pts.push(pt);
+        }
+      }
+    }
+
+    // Fallback para polígonos muito estreitos ou alongados com poucos pontos de grade internos
+    if (pts.length < 16 && Array.isArray(roi.polygons)) {
+      for (const poly of roi.polygons) {
+        const ring = poly.outer || [];
+        const step = Math.max(1, Math.floor(ring.length / 24));
+        for (let i = 0; i < ring.length - 1; i += step) {
+          pts.push([ring[i][0], ring[i][1]]);
+          pts.push([
+            (ring[i][0] + ring[i + 1][0]) * 0.5,
+            (ring[i][1] + ring[i + 1][1]) * 0.5,
+          ]);
+        }
+      }
+    }
+
+    if (pts.length === 0) {
+      pts.push([(minLon + maxLon) * 0.5, (minLat + maxLat) * 0.5]);
+    }
+    return pts;
+  }
+
+  function extractFootprintPolygons(geometry) {
+    const polys = [];
+    if (!geometry || !geometry.type || !Array.isArray(geometry.coordinates)) return polys;
+    if (geometry.type === "Polygon") {
+      const outer = closeRing(geometry.coordinates[0]);
+      if (outer) {
+        const holes = [];
+        for (let i = 1; i < geometry.coordinates.length; i++) {
+          const h = closeRing(geometry.coordinates[i]);
+          if (h) holes.push(h);
+        }
+        polys.push({ outer, holes });
+      }
+    } else if (geometry.type === "MultiPolygon") {
+      for (const rings of geometry.coordinates) {
+        if (!Array.isArray(rings) || rings.length === 0) continue;
+        const outer = closeRing(rings[0]);
+        if (!outer) continue;
+        const holes = [];
+        for (let i = 1; i < rings.length; i++) {
+          const h = closeRing(rings[i]);
+          if (h) holes.push(h);
+        }
+        polys.push({ outer, holes });
+      }
+    }
+    return polys;
+  }
+
+  function computeSceneCoverageMask(samplePoints, footprintPolygons, featBbox) {
+    const n = samplePoints.length;
+    const mask = new Uint8Array(n);
+    if (n === 0) return { mask, count: 0, pct: 0 };
+
+    const hasBbox = Array.isArray(featBbox) && featBbox.length >= 4;
+    const hasFootprint = Array.isArray(footprintPolygons) && footprintPolygons.length > 0;
+    let count = 0;
+
+    for (let i = 0; i < n; i++) {
+      const pt = samplePoints[i];
+      if (hasBbox && (pt[0] < featBbox[0] || pt[0] > featBbox[2] || pt[1] < featBbox[1] || pt[1] > featBbox[3])) {
+        continue;
+      }
+      if (!hasFootprint || pointInPolygonsWgs(pt, footprintPolygons)) {
+        mask[i] = 1;
+        count++;
+      }
+    }
+
+    const pct = Number(((count / n) * 100).toFixed(1));
+    return { mask, count, pct };
+  }
+
+  function computeUnionCoveragePct(scenes, nSamples) {
+    if (!Array.isArray(scenes) || scenes.length === 0 || !nSamples) return 0;
+    const union = new Uint8Array(nSamples);
+    let covered = 0;
+    for (const s of scenes) {
+      if (!s || !s.coverageMask) continue;
+      const m = s.coverageMask;
+      const len = Math.min(nSamples, m.length);
+      for (let i = 0; i < len; i++) {
+        if (m[i] && !union[i]) {
+          union[i] = 1;
+          covered++;
+        }
+      }
+    }
+    return Number(((covered / nSamples) * 100).toFixed(1));
+  }
+
+  function daysBetweenDates(d1, d2) {
+    const t1 = Date.parse(d1);
+    const t2 = Date.parse(d2);
+    if (!Number.isFinite(t1) || !Number.isFinite(t2)) return 0;
+    return Math.abs(t1 - t2) / 86400000;
+  }
+
+  function computeMinimumCover(scenes, nSamples) {
+    if (!Array.isArray(scenes) || scenes.length === 0 || !nSamples) {
+      return {
+        sceneIds: [],
+        scenes: [],
+        achievedPct: 0,
+        maxAchievablePct: 0,
+        requiredTiles: [],
+      };
+    }
+
+    const maxMask = new Uint8Array(nSamples);
+    let maxCovered = 0;
+    for (const s of scenes) {
+      if (!s.coverageMask) continue;
+      for (let i = 0; i < nSamples; i++) {
+        if (s.coverageMask[i] && !maxMask[i]) {
+          maxMask[i] = 1;
+          maxCovered++;
+        }
+      }
+    }
+    const maxAchievablePct = Number(((maxCovered / nSamples) * 100).toFixed(1));
+
+    const covered = new Uint8Array(nSamples);
+    let coveredCount = 0;
+    const selected = [];
+    const usedIds = new Set();
+
+    while (coveredCount < maxCovered) {
+      let bestGain = 0;
+      const gains = new Array(scenes.length);
+
+      for (let idx = 0; idx < scenes.length; idx++) {
+        const s = scenes[idx];
+        if (usedIds.has(s.id) || !s.coverageMask) {
+          gains[idx] = 0;
+          continue;
+        }
+        let g = 0;
+        const m = s.coverageMask;
+        for (let p = 0; p < nSamples; p++) {
+          if (m[p] && !covered[p]) g++;
+        }
+        gains[idx] = g;
+        if (g > bestGain) bestGain = g;
+      }
+
+      if (bestGain === 0) break;
+
+      const gainFloor = Math.max(1, Math.floor(bestGain * 0.985));
+      let bestIdx = -1;
+      let bestScore = Infinity;
+
+      for (let idx = 0; idx < scenes.length; idx++) {
+        const g = gains[idx];
+        if (g < gainFloor) continue;
+        const s = scenes[idx];
+
+        let score = Number(s.cloudCover || 0);
+        if (selected.length > 0) {
+          let minDays = Infinity;
+          for (const sel of selected) {
+            const d = daysBetweenDates(s.dateStr, sel.dateStr);
+            if (d < minDays) minDays = d;
+          }
+          if (Number.isFinite(minDays)) {
+            score += 0.2 * minDays;
+          }
+        }
+
+        if (bestIdx < 0) {
+          bestIdx = idx;
+          bestScore = score;
+        } else {
+          const prev = scenes[bestIdx];
+          const prevGain = gains[bestIdx];
+          const betterScore = score < bestScore - 1e-6;
+          const sameScoreMoreGain = Math.abs(score - bestScore) <= 1e-6 && g > prevGain;
+          const sameGainNewer =
+            Math.abs(score - bestScore) <= 1e-6 &&
+            g === prevGain &&
+            (s.cloudCover < prev.cloudCover || (s.cloudCover === prev.cloudCover && s.dateStr > prev.dateStr));
+          if (betterScore || sameScoreMoreGain || sameGainNewer) {
+            bestIdx = idx;
+            bestScore = score;
+          }
+        }
+      }
+
+      if (bestIdx < 0) break;
+      const chosen = scenes[bestIdx];
+      selected.push(chosen);
+      usedIds.add(chosen.id);
+      for (let p = 0; p < nSamples; p++) {
+        if (chosen.coverageMask[p] && !covered[p]) {
+          covered[p] = 1;
+          coveredCount++;
+        }
+      }
+    }
+
+    const achievedPct = Number(((coveredCount / nSamples) * 100).toFixed(1));
+    const requiredTiles = Array.from(new Set(selected.map((s) => s.mgrsTile)));
+    return {
+      sceneIds: selected.map((s) => s.id),
+      scenes: selected,
+      achievedPct,
+      maxAchievablePct,
+      requiredTiles,
+    };
+  }
+
   function computeBboxCoveragePct(userBbox, featBbox) {
     if (!Array.isArray(featBbox) || featBbox.length < 4) return 100;
     const uW = Math.max(1e-9, userBbox[2] - userBbox[0]);
@@ -275,8 +543,17 @@
     return m ? m[1] : "TILE";
   }
 
-  async function searchSentinel2Scenes({ bbox, startDate, endDate, maxCloud, limit = 30 }) {
-    if (!Array.isArray(bbox) || bbox.length < 4) {
+  async function searchSentinel2Scenes({
+    roi = null,
+    bbox = null,
+    startDate,
+    endDate,
+    maxCloud,
+    maxPages = 2,
+    pageLimit = 200,
+  }) {
+    const targetBbox = (roi && roi.bbox) || bbox;
+    if (!Array.isArray(targetBbox) || targetBbox.length < 4) {
       throw new Error("Caixa delimitadora (bbox) inválida.");
     }
     if (!startDate || !endDate) {
@@ -286,32 +563,58 @@
       throw new Error("A data inicial não pode ser posterior à data final.");
     }
 
-    const payload = {
+    let payload = {
       collections: ["sentinel-2-l2a"],
-      bbox,
+      bbox: targetBbox,
       datetime: `${startDate}T00:00:00Z/${endDate}T23:59:59Z`,
       query: {
         "eo:cloud_cover": { lte: Number(maxCloud) },
       },
       sortby: [{ field: "properties.eo:cloud_cover", direction: "asc" }],
-      limit,
+      limit: pageLimit,
     };
 
-    const resp = await fetch(STAC_SEARCH_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const rawFeatures = [];
+    const seenIds = new Set();
+    let nextUrl = STAC_SEARCH_URL;
 
-    if (!resp.ok) {
-      throw new Error(`Falha na consulta ao catálogo STAC Sentinel-2 (HTTP ${resp.status}).`);
+    for (let page = 0; page < maxPages; page++) {
+      const resp = await fetch(nextUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!resp.ok) {
+        throw new Error(`Falha na consulta ao catálogo STAC Sentinel-2 (HTTP ${resp.status}).`);
+      }
+
+      const data = await resp.json();
+      const features = Array.isArray(data.features) ? data.features : [];
+      for (const f of features) {
+        if (f && f.id && !seenIds.has(f.id)) {
+          seenIds.add(f.id);
+          rawFeatures.push(f);
+        }
+      }
+
+      if (features.length < pageLimit) break;
+      const nextLink = Array.isArray(data.links)
+        ? data.links.find((l) => l && l.rel === "next" && l.body)
+        : null;
+      if (!nextLink) break;
+
+      nextUrl = nextLink.href || STAC_SEARCH_URL;
+      payload = nextLink.merge ? { ...payload, ...nextLink.body } : nextLink.body;
     }
 
-    const data = await resp.json();
-    const features = Array.isArray(data.features) ? data.features : [];
-    const scenes = [];
+    const samplePoints =
+      roi && Array.isArray(roi.polygons) && roi.polygons.length > 0
+        ? buildRoiSamplePoints(roi)
+        : [];
 
-    for (const f of features) {
+    const scenes = [];
+    for (const f of rawFeatures) {
       const a = f.assets || {};
       if (!REQUIRED_ASSETS.every((k) => a[k] && a[k].href)) continue;
 
@@ -325,8 +628,19 @@
       const platform = String(props.platform || f.id.slice(0, 3) || "S2").toUpperCase();
       const epsg = parseEpsgFromProps(props);
       const boaOffsetApplied = Boolean(props["earthsearch:boa_offset_applied"]);
-      const coveragePct = computeBboxCoveragePct(bbox, f.bbox);
       const thumbnailUrl = a.thumbnail && a.thumbnail.href ? a.thumbnail.href : null;
+
+      let coveragePct = 100;
+      let coverageMask = null;
+      if (samplePoints.length > 0) {
+        const fp = extractFootprintPolygons(f.geometry);
+        const cov = computeSceneCoverageMask(samplePoints, fp, f.bbox);
+        if (cov.count === 0) continue; // Tocou apenas a bbox sem intersectar o polígono real
+        coveragePct = cov.pct;
+        coverageMask = cov.mask;
+      } else {
+        coveragePct = computeBboxCoveragePct(targetBbox, f.bbox);
+      }
 
       const assets = {};
       for (const k of REQUIRED_ASSETS) {
@@ -347,12 +661,50 @@
         epsg,
         boaOffsetApplied,
         coveragePct,
+        coverageMask,
         thumbnailUrl,
         assets,
       });
     }
 
-    return scenes;
+    scenes.sort((a, b) => {
+      if (a.cloudCover !== b.cloudCover) return a.cloudCover - b.cloudCover;
+      return b.dateStr.localeCompare(a.dateStr);
+    });
+
+    const tileMap = new Map();
+    for (const s of scenes) {
+      let info = tileMap.get(s.mgrsTile);
+      if (!info) {
+        info = { tile: s.mgrsTile, count: 0, maxCoveragePct: 0 };
+        tileMap.set(s.mgrsTile, info);
+      }
+      info.count++;
+      if (s.coveragePct > info.maxCoveragePct) info.maxCoveragePct = s.coveragePct;
+    }
+
+    const tiles = Array.from(tileMap.values()).sort((a, b) => {
+      if (b.maxCoveragePct !== a.maxCoveragePct) return b.maxCoveragePct - a.maxCoveragePct;
+      return a.tile.localeCompare(b.tile);
+    });
+
+    const recommendedCover =
+      samplePoints.length > 0
+        ? computeMinimumCover(scenes, samplePoints.length)
+        : {
+            sceneIds: scenes.length > 0 ? [scenes[0].id] : [],
+            scenes: scenes.length > 0 ? [scenes[0]] : [],
+            achievedPct: scenes.length > 0 ? scenes[0].coveragePct : 0,
+            maxAchievablePct: scenes.length > 0 ? scenes[0].coveragePct : 0,
+            requiredTiles: scenes.length > 0 ? [scenes[0].mgrsTile] : [],
+          };
+
+    return {
+      scenes,
+      tiles,
+      nSamples: samplePoints.length,
+      recommendedCover,
+    };
   }
 
   function rasterizePolygonsPx(polygonsPx, width, height) {
@@ -797,6 +1149,9 @@
     DEFAULT_BAND_NAMES,
     sanitizeStem,
     parsePolygonFile,
+    buildRoiSamplePoints,
+    computeUnionCoveragePct,
+    computeMinimumCover,
     searchSentinel2Scenes,
     rasterizePolygonsPx,
     encodeGeoTiffUint16Planar,
