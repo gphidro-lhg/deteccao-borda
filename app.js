@@ -173,7 +173,7 @@
   async function predictSceneChunked(session, hwc, nodata, width, height, onChunkProgress, options = {}) {
     const patchSize = 64;
     const stride = Number(options.stride || 48);
-    const chunkPatches = Number(options.chunkPatches || 32);
+    const chunkPatches = Number(options.chunkPatches || 16);
     const { rowStarts, colStarts, ph, pw } = computePredictionGrid(height, width, patchSize, stride);
 
     let workHwc = hwc;
@@ -225,13 +225,13 @@
     const inName = session.inputNames[0];
     const outName = session.outputNames[0];
     const patchFloats = patchSize * patchSize * 6;
-    const batchBuf = new Float32Array(chunkPatches * patchFloats);
     const rowCopyFloats = patchSize * 6;
     let lastYield = performance.now();
 
     for (let i = 0; i < activeCoords.length; i += chunkPatches) {
       const end = Math.min(i + chunkPatches, activeCoords.length);
       const nBatch = end - i;
+      const batchData = new Float32Array(nBatch * patchFloats);
 
       for (let bi = 0; bi < nBatch; bi++) {
         const [r0, c0] = activeCoords[i + bi];
@@ -239,15 +239,13 @@
         for (let dr = 0; dr < patchSize; dr++) {
           const srcRowStart = ((r0 + dr) * pw + c0) * 6;
           const dstRowStart = pOff + dr * rowCopyFloats;
-          batchBuf.set(workHwc.subarray(srcRowStart, srcRowStart + rowCopyFloats), dstRowStart);
+          batchData.set(workHwc.subarray(srcRowStart, srcRowStart + rowCopyFloats), dstRowStart);
         }
       }
 
-      const inputSlice = nBatch === chunkPatches ? batchBuf : batchBuf.subarray(0, nBatch * patchFloats);
-      const tensor = new ort.Tensor("float32", inputSlice, [nBatch, patchSize, patchSize, 6]);
+      const tensor = new ort.Tensor("float32", batchData, [nBatch, patchSize, patchSize, 6]);
       const results = await session.run({ [inName]: tensor });
-      const outTensor = results[outName];
-      const outArr = outTensor.data;
+      const outArr = results[outName].data;
 
       for (let bi = 0; bi < nBatch; bi++) {
         const [r0, c0] = activeCoords[i + bi];
@@ -261,9 +259,6 @@
           }
         }
       }
-
-      if (outTensor && typeof outTensor.dispose === "function") outTensor.dispose();
-      if (typeof tensor.dispose === "function") tensor.dispose();
 
       if (onChunkProgress) {
         onChunkProgress(end / activeCoords.length, {
@@ -844,7 +839,6 @@
   if (typeof ort !== "undefined") {
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.simd = true;
-    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
   }
 
   function escapeHtml(str) {
@@ -1621,34 +1615,12 @@
     downloadAndImportScenes(selected);
   });
 
-  async function createSessionWithFallback(buf) {
-    if (typeof navigator !== "undefined" && navigator.gpu) {
-      try {
-        const session = await ort.InferenceSession.create(buf, {
-          executionProviders: ["webgpu"],
-          graphOptimizationLevel: "all",
-        });
-        const dummyIn = new ort.Tensor("float32", new Float32Array(64 * 64 * 6), [1, 64, 64, 6]);
-        const res = await session.run({ [session.inputNames[0]]: dummyIn });
-        const outT = res[session.outputNames[0]];
-        if (outT && typeof outT.dispose === "function") outT.dispose();
-        if (typeof dummyIn.dispose === "function") dummyIn.dispose();
-        return { session, provider: "webgpu" };
-      } catch (_) {
-        // Fallback transparente para WebAssembly caso WebGPU falhe em algum operador
-      }
-    }
-    const session = await ort.InferenceSession.create(buf, {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-    });
-    return { session, provider: "wasm" };
-  }
-
   async function getOrCreateSession(modelKey) {
     if (state.customOnnx) {
       if (!state.sessions["custom"]) {
-        state.sessions["custom"] = await createSessionWithFallback(state.customOnnx.buffer);
+        state.sessions["custom"] = await ort.InferenceSession.create(state.customOnnx.buffer, {
+          executionProviders: ["wasm"],
+        });
       }
       return state.sessions["custom"];
     }
@@ -1659,7 +1631,9 @@
         throw new Error(`Não foi possível baixar '${url}' (HTTP ${resp.status}). Gere o arquivo pelo Notebook 11 ou carregue um .onnx local.`);
       }
       const buf = await resp.arrayBuffer();
-      state.sessions[modelKey] = await createSessionWithFallback(buf);
+      state.sessions[modelKey] = await ort.InferenceSession.create(buf, {
+        executionProviders: ["wasm"],
+      });
     }
     return state.sessions[modelKey];
   }
@@ -1712,11 +1686,9 @@
     try {
       elRunStatus.className = "status-box info";
       elRunStatus.textContent = `Carregando modelo ${MODEL_LABELS[modelKey]}...`;
-      setProgress(2, "Inicializando motor de inferência (WebGPU / WebAssembly)...");
-      const { session, provider } = await getOrCreateSession(modelKey);
-      const accelLabel = provider === "webgpu" ? "WebGPU (GPU)" : "WebAssembly (CPU)";
-      const chunkPatches = provider === "webgpu" ? 64 : 32;
-      elRunStatus.textContent = `Executando ${MODEL_LABELS[modelKey]} via ${accelLabel} (passo ${stride} px)...`;
+      setProgress(2, "Inicializando sessão ONNX WebAssembly (CPU)...");
+      const session = await getOrCreateSession(modelKey);
+      elRunStatus.textContent = `Executando ${MODEL_LABELS[modelKey]} via WebAssembly (CPU · passo ${stride} px)...`;
 
       const zip = new JSZip();
       const summaryRows = [];
@@ -1744,10 +1716,10 @@
               const skipTxt = info && info.skippedPct > 0 ? ` · ${info.skippedPct}% vazios ignorados` : "";
               setProgress(
                 basePct + spanPct * (0.1 + 0.8 * frac),
-                `[${idx + 1}/${state.files.length}] ${file.name} — ${Math.round(frac * 100)}% [${accelLabel}${skipTxt}]`
+                `[${idx + 1}/${state.files.length}] ${file.name} — ${Math.round(frac * 100)}% [WebAssembly (CPU)${skipTxt}]`
               );
             },
-            { stride, chunkPatches }
+            { stride, chunkPatches: 16 }
           );
 
           let mask = new Uint8Array(width * height);
