@@ -931,6 +931,11 @@
   }
 
   function computeBoaDnOffset(asset, scene) {
+    // Na coleção Element84 sentinel-2-l2a, earthsearch:boa_offset_applied=true indica
+    // que o offset de +1000 já foi removido nos pixels do COG (mesmo que raster:bands ainda traga offset=-0.1).
+    if (scene && scene.boaOffsetApplied) {
+      return 0;
+    }
     const rb = asset && Array.isArray(asset.rasterBands) ? asset.rasterBands[0] : null;
     if (rb && Number.isFinite(Number(rb.offset)) && Number.isFinite(Number(rb.scale))) {
       const offset = Number(rb.offset);
@@ -938,9 +943,8 @@
       if (offset < 0 && scale > 0) {
         return Math.round(-offset / scale);
       }
-      return 0;
     }
-    return scene && scene.boaOffsetApplied ? 1000 : 0;
+    return 0;
   }
 
   function tightenWindowToPolygons(tilePolygonsPx, col0, row0, col1, row1) {

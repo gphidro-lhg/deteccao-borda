@@ -761,13 +761,20 @@
         maskVis[vi] = mask[si];
 
         const pOff = vi * 4;
-        const sOff = si * 6;
-        for (let b = 0; b < 3; b++) {
-          const span = Math.max(1e-6, hi[b] - lo[b]);
-          const norm = Math.min(1, Math.max(0, (hwc[sOff + b] - lo[b]) / span));
-          buf[pOff + b] = Math.round(norm * 255);
+        if (nodata[si]) {
+          buf[pOff] = 0;
+          buf[pOff + 1] = 0;
+          buf[pOff + 2] = 0;
+          buf[pOff + 3] = 255;
+        } else {
+          const sOff = si * 6;
+          for (let b = 0; b < 3; b++) {
+            const span = Math.max(1e-6, hi[b] - lo[b]);
+            const norm = Math.min(1, Math.max(0, (hwc[sOff + b] - lo[b]) / span));
+            buf[pOff + b] = Math.round(Math.pow(norm, 1 / 1.8) * 255);
+          }
+          buf[pOff + 3] = 255;
         }
-        buf[pOff + 3] = 255;
       }
     }
 
