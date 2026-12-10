@@ -170,10 +170,10 @@
     return i;
   }
 
-  async function predictSceneChunked(session, hwc, nodata, width, height, onChunkProgress) {
+  async function predictSceneChunked(session, hwc, nodata, width, height, onChunkProgress, options = {}) {
     const patchSize = 64;
-    const stride = 32;
-    const chunkPatches = 16;
+    const stride = Number(options.stride || 48);
+    const chunkPatches = Number(options.chunkPatches || 32);
     const { rowStarts, colStarts, ph, pw } = computePredictionGrid(height, width, patchSize, stride);
 
     let workHwc = hwc;
@@ -190,37 +190,67 @@
       }
     }
 
-    const coords = [];
-    for (const r of rowStarts) {
-      for (const c of colStarts) coords.push([r, c]);
+    const totalPatches = rowStarts.length * colStarts.length;
+    const activeCoords = [];
+    for (const r0 of rowStarts) {
+      const rEnd = Math.min(height, r0 + patchSize);
+      for (const c0 of colStarts) {
+        const cEnd = Math.min(width, c0 + patchSize);
+        let hasValid = false;
+        for (let r = r0; r < rEnd && !hasValid; r++) {
+          const rowBase = r * width;
+          for (let c = c0; c < cEnd; c++) {
+            if (!nodata[rowBase + c]) {
+              hasValid = true;
+              break;
+            }
+          }
+        }
+        if (hasValid) activeCoords.push([r0, c0]);
+      }
+    }
+
+    const skippedPct =
+      totalPatches > 0 ? Math.round(((totalPatches - activeCoords.length) / totalPatches) * 100) : 0;
+
+    if (activeCoords.length === 0) {
+      if (onChunkProgress) {
+        onChunkProgress(1, { activePatches: 0, totalPatches, skippedPct: 100 });
+      }
+      return new Float32Array(width * height);
     }
 
     const recon = new Float32Array(ph * pw);
     const counts = new Float32Array(ph * pw);
     const inName = session.inputNames[0];
     const outName = session.outputNames[0];
+    const patchFloats = patchSize * patchSize * 6;
+    const batchBuf = new Float32Array(chunkPatches * patchFloats);
+    const rowCopyFloats = patchSize * 6;
+    let lastYield = performance.now();
 
-    for (let i = 0; i < coords.length; i += chunkPatches) {
-      const end = Math.min(i + chunkPatches, coords.length);
+    for (let i = 0; i < activeCoords.length; i += chunkPatches) {
+      const end = Math.min(i + chunkPatches, activeCoords.length);
       const nBatch = end - i;
-      const batchData = new Float32Array(nBatch * patchSize * patchSize * 6);
 
       for (let bi = 0; bi < nBatch; bi++) {
-        const [r0, c0] = coords[i + bi];
-        const pOff = bi * patchSize * patchSize * 6;
+        const [r0, c0] = activeCoords[i + bi];
+        const pOff = bi * patchFloats;
         for (let dr = 0; dr < patchSize; dr++) {
           const srcRowStart = ((r0 + dr) * pw + c0) * 6;
-          const dstRowStart = pOff + dr * patchSize * 6;
-          batchData.set(workHwc.subarray(srcRowStart, srcRowStart + patchSize * 6), dstRowStart);
+          const dstRowStart = pOff + dr * rowCopyFloats;
+          batchBuf.set(workHwc.subarray(srcRowStart, srcRowStart + rowCopyFloats), dstRowStart);
         }
       }
 
-      const tensor = new ort.Tensor("float32", batchData, [nBatch, patchSize, patchSize, 6]);
+      const inputSlice = nBatch === chunkPatches ? batchBuf : batchBuf.subarray(0, nBatch * patchFloats);
+      const tensor = new ort.Tensor("float32", inputSlice, [nBatch, patchSize, patchSize, 6]);
       const results = await session.run({ [inName]: tensor });
-      const outArr = results[outName].data;
+      const outTensor = results[outName];
+      const outArr = outTensor.data;
 
       for (let bi = 0; bi < nBatch; bi++) {
-        const [r0, c0] = coords[i + bi];
+        const [r0, c0] = activeCoords[i + bi];
         const oOff = bi * patchSize * patchSize;
         for (let dr = 0; dr < patchSize; dr++) {
           const dstIdx = (r0 + dr) * pw + c0;
@@ -232,8 +262,22 @@
         }
       }
 
-      if (onChunkProgress) onChunkProgress(end / coords.length);
-      await new Promise((res) => setTimeout(res, 0));
+      if (outTensor && typeof outTensor.dispose === "function") outTensor.dispose();
+      if (typeof tensor.dispose === "function") tensor.dispose();
+
+      if (onChunkProgress) {
+        onChunkProgress(end / activeCoords.length, {
+          activePatches: activeCoords.length,
+          totalPatches,
+          skippedPct,
+        });
+      }
+
+      const now = performance.now();
+      if (now - lastYield >= 80 || end === activeCoords.length) {
+        lastYield = now;
+        await new Promise((res) => setTimeout(res, 0));
+      }
     }
 
     const prob = new Float32Array(width * height);
@@ -253,37 +297,77 @@
 
   function morphOp3x3(mask, width, height, isDilate) {
     const out = new Uint8Array(width * height);
+    let minR = height;
+    let maxR = -1;
+    let minC = width;
+    let maxC = -1;
+
     for (let r = 0; r < height; r++) {
-      const r0 = Math.max(0, r - 1);
-      const r1 = Math.min(height - 1, r + 1);
+      const rowBase = r * width;
       for (let c = 0; c < width; c++) {
-        const c0 = Math.max(0, c - 1);
-        const c1 = Math.min(width - 1, c + 1);
-        if (isDilate) {
-          let hit = 0;
-          for (let rr = r0; rr <= r1 && !hit; rr++) {
-            for (let cc = c0; cc <= c1; cc++) {
-              if (mask[rr * width + cc]) {
-                hit = 1;
-                break;
-              }
-            }
-          }
-          out[r * width + c] = hit;
-        } else {
-          let allOne = 1;
-          for (let rr = r0; rr <= r1 && allOne; rr++) {
-            for (let cc = c0; cc <= c1; cc++) {
-              if (!mask[rr * width + cc]) {
-                allOne = 0;
-                break;
-              }
-            }
-          }
-          out[r * width + c] = allOne;
+        if (mask[rowBase + c]) {
+          if (r < minR) minR = r;
+          if (r > maxR) maxR = r;
+          if (c < minC) minC = c;
+          if (c > maxC) maxC = c;
         }
       }
     }
+
+    if (minR > maxR) return out;
+
+    const r0 = isDilate ? Math.max(0, minR - 1) : minR;
+    const r1 = isDilate ? Math.min(height - 1, maxR + 1) : maxR;
+    const c0 = isDilate ? Math.max(0, minC - 1) : minC;
+    const c1 = isDilate ? Math.min(width - 1, maxC + 1) : maxC;
+    const tmp = new Uint8Array(width * height);
+
+    // Passo 1: horizontal 1D (3 taps)
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * width;
+      for (let c = c0; c <= c1; c++) {
+        if (isDilate) {
+          tmp[rowBase + c] =
+            mask[rowBase + c] ||
+            (c > 0 && mask[rowBase + c - 1]) ||
+            (c + 1 < width && mask[rowBase + c + 1])
+              ? 1
+              : 0;
+        } else {
+          tmp[rowBase + c] =
+            mask[rowBase + c] &&
+            (c === 0 || mask[rowBase + c - 1]) &&
+            (c + 1 === width || mask[rowBase + c + 1])
+              ? 1
+              : 0;
+        }
+      }
+    }
+
+    // Passo 2: vertical 1D (3 taps)
+    for (let r = r0; r <= r1; r++) {
+      const rowBase = r * width;
+      const upBase = rowBase - width;
+      const dnBase = rowBase + width;
+      for (let c = c0; c <= c1; c++) {
+        if (isDilate) {
+          out[rowBase + c] =
+            tmp[rowBase + c] ||
+            (r > 0 && tmp[upBase + c]) ||
+            (r + 1 < height && tmp[dnBase + c])
+              ? 1
+              : 0;
+        } else {
+          out[rowBase + c] =
+            tmp[rowBase + c] &&
+            (r === 0 || tmp[upBase + c]) &&
+            (r + 1 === height || tmp[dnBase + c])
+              ? 1
+              : 0;
+        }
+      }
+    }
+
     return out;
   }
 
@@ -401,7 +485,8 @@
     // Coordenadas de vértices na grade (col 0..width, row 0..height), row crescendo para baixo.
     // Orientação: água à esquerda no sentido da aresta -> contorno externo dá área < 0; ilha (buraco) dá área > 0.
     const outEdges = new Map();
-    const keyPt = (x, y) => `${x},${y}`;
+    const strideX = width + 1;
+    const keyPt = (x, y) => y * strideX + x;
     const addEdge = (x1, y1, x2, y2) => {
       const k = keyPt(x1, y1);
       let list = outEdges.get(k);
@@ -759,6 +844,7 @@
   if (typeof ort !== "undefined") {
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.simd = true;
+    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
   }
 
   function escapeHtml(str) {
@@ -805,6 +891,7 @@
 
   const elModelSelect = document.getElementById("model-select");
   const elModelStatus = document.getElementById("model-status-box");
+  const elSpeedMode = document.getElementById("speed-mode");
   const elCustomOnnx = document.getElementById("custom-onnx-input");
   const elDropzone = document.getElementById("dropzone");
   const elTifInput = document.getElementById("tif-input");
@@ -1534,12 +1621,34 @@
     downloadAndImportScenes(selected);
   });
 
+  async function createSessionWithFallback(buf) {
+    if (typeof navigator !== "undefined" && navigator.gpu) {
+      try {
+        const session = await ort.InferenceSession.create(buf, {
+          executionProviders: ["webgpu"],
+          graphOptimizationLevel: "all",
+        });
+        const dummyIn = new ort.Tensor("float32", new Float32Array(64 * 64 * 6), [1, 64, 64, 6]);
+        const res = await session.run({ [session.inputNames[0]]: dummyIn });
+        const outT = res[session.outputNames[0]];
+        if (outT && typeof outT.dispose === "function") outT.dispose();
+        if (typeof dummyIn.dispose === "function") dummyIn.dispose();
+        return { session, provider: "webgpu" };
+      } catch (_) {
+        // Fallback transparente para WebAssembly caso WebGPU falhe em algum operador
+      }
+    }
+    const session = await ort.InferenceSession.create(buf, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    return { session, provider: "wasm" };
+  }
+
   async function getOrCreateSession(modelKey) {
     if (state.customOnnx) {
       if (!state.sessions["custom"]) {
-        state.sessions["custom"] = await ort.InferenceSession.create(state.customOnnx.buffer, {
-          executionProviders: ["wasm"],
-        });
+        state.sessions["custom"] = await createSessionWithFallback(state.customOnnx.buffer);
       }
       return state.sessions["custom"];
     }
@@ -1550,9 +1659,7 @@
         throw new Error(`Não foi possível baixar '${url}' (HTTP ${resp.status}). Gere o arquivo pelo Notebook 11 ou carregue um .onnx local.`);
       }
       const buf = await resp.arrayBuffer();
-      state.sessions[modelKey] = await ort.InferenceSession.create(buf, {
-        executionProviders: ["wasm"],
-      });
+      state.sessions[modelKey] = await createSessionWithFallback(buf);
     }
     return state.sessions[modelKey];
   }
@@ -1595,6 +1702,7 @@
     state.lastZipBlob = null;
 
     const modelKey = elModelSelect.value;
+    const stride = parseInt(elSpeedMode.value, 10) || 48;
     const filterMode = elFilterMode.value;
     const minAreaHa = parseFloat(elMinArea.value);
     const minAreaPx = Math.max(1, Math.round(minAreaHa * 100));
@@ -1604,8 +1712,11 @@
     try {
       elRunStatus.className = "status-box info";
       elRunStatus.textContent = `Carregando modelo ${MODEL_LABELS[modelKey]}...`;
-      setProgress(2, "Inicializando sessão ONNX WebAssembly...");
-      const session = await getOrCreateSession(modelKey);
+      setProgress(2, "Inicializando motor de inferência (WebGPU / WebAssembly)...");
+      const { session, provider } = await getOrCreateSession(modelKey);
+      const accelLabel = provider === "webgpu" ? "WebGPU (GPU)" : "WebAssembly (CPU)";
+      const chunkPatches = provider === "webgpu" ? 64 : 32;
+      elRunStatus.textContent = `Executando ${MODEL_LABELS[modelKey]} via ${accelLabel} (passo ${stride} px)...`;
 
       const zip = new JSZip();
       const summaryRows = [];
@@ -1623,12 +1734,21 @@
           const { width, height, hwc, nodata, gt, srcEpsg, bandMsg, scaleLabel } =
             await readGeoTiffSwir6(file);
 
-          const prob = await predictSceneChunked(session, hwc, nodata, width, height, (frac) => {
-            setProgress(
-              basePct + spanPct * (0.1 + 0.8 * frac),
-              `[${idx + 1}/${state.files.length}] Inferindo ${file.name} (${Math.round(frac * 100)}%)...`
-            );
-          });
+          const prob = await predictSceneChunked(
+            session,
+            hwc,
+            nodata,
+            width,
+            height,
+            (frac, info) => {
+              const skipTxt = info && info.skippedPct > 0 ? ` · ${info.skippedPct}% vazios ignorados` : "";
+              setProgress(
+                basePct + spanPct * (0.1 + 0.8 * frac),
+                `[${idx + 1}/${state.files.length}] ${file.name} — ${Math.round(frac * 100)}% [${accelLabel}${skipTxt}]`
+              );
+            },
+            { stride, chunkPatches }
+          );
 
           let mask = new Uint8Array(width * height);
           for (let i = 0; i < mask.length; i++) {
