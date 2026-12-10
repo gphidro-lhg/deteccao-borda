@@ -746,6 +746,7 @@
     applyCloseOpen3x3,
     filterConnectedComponents,
     vectorizeMaskToPolygons,
+    ensureProjDef,
     toCsvString,
   };
   if (typeof module !== "undefined" && module.exports) {
@@ -760,11 +761,42 @@
     ort.env.wasm.simd = true;
   }
 
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function triggerBlobDownload(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function formatLocalDate(d) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
   const state = {
-    files: [],
+    files: [], // { name, size, file, source: "local" | "sentinel", blob: Blob | null }
     sessions: {},
     customOnnx: null, // { name, buffer }
     lastZipBlob: null,
+    roi: null,
+    s2Scenes: [],
+    selectedSceneIds: new Set(),
+    isDownloadingS2: false,
   };
 
   const elModelSelect = document.getElementById("model-select");
@@ -773,6 +805,8 @@
   const elDropzone = document.getElementById("dropzone");
   const elTifInput = document.getElementById("tif-input");
   const elFileList = document.getElementById("file-list");
+  const elLoadedCount = document.getElementById("loaded-count");
+  const elClearFilesBtn = document.getElementById("clear-files-btn");
   const elFilterMode = document.getElementById("filter-mode");
   const elMinArea = document.getElementById("min-area-ha");
   const elMinAreaVal = document.getElementById("min-area-val");
@@ -789,13 +823,60 @@
   const elTableWrap = document.getElementById("table-wrap");
   const elTableBody = document.querySelector("#summary-table tbody");
 
-  // Abas
+  // Elementos Sentinel-2 / Polígono
+  const elSourceSentinelPanel = document.getElementById("source-sentinel-panel");
+  const elSourceUploadPanel = document.getElementById("source-upload-panel");
+  const elPolyDropzone = document.getElementById("poly-dropzone");
+  const elPolyInput = document.getElementById("poly-input");
+  const elPolyInfo = document.getElementById("poly-info");
+  const elS2DateStart = document.getElementById("s2-date-start");
+  const elS2DateEnd = document.getElementById("s2-date-end");
+  const elS2MaxCloud = document.getElementById("s2-max-cloud");
+  const elS2MaxCloudVal = document.getElementById("s2-max-cloud-val");
+  const elS2ClipPoly = document.getElementById("s2-clip-poly");
+  const elS2SearchBtn = document.getElementById("s2-search-btn");
+  const elS2SearchStatus = document.getElementById("s2-search-status");
+  const elS2ScenesCard = document.getElementById("s2-scenes-card");
+  const elS2ScenesCount = document.getElementById("s2-scenes-count");
+  const elS2DownloadSelectedBtn = document.getElementById("s2-download-selected-btn");
+  const elS2DlProgressWrap = document.getElementById("s2-dl-progress-wrap");
+  const elS2DlProgressFill = document.getElementById("s2-dl-progress-fill");
+  const elS2DlProgressLabel = document.getElementById("s2-dl-progress-label");
+  const elS2DlStatus = document.getElementById("s2-dl-status");
+  const elS2ScenesList = document.getElementById("s2-scenes-list");
+
+  // Inicializar datas padrão (últimos 6 meses)
+  (function initDefaultDates() {
+    const today = new Date();
+    const sixMonthsAgo = new Date(today.getTime());
+    sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
+    elS2DateEnd.value = formatLocalDate(today);
+    elS2DateStart.value = formatLocalDate(sixMonthsAgo);
+  })();
+
+  // Abas principais
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById(btn.dataset.tab).classList.add("active");
+    });
+  });
+
+  // Alternador de origem (Baixar Sentinel-2 vs Importar GeoTIFF)
+  document.querySelectorAll(".source-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".source-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const mode = btn.dataset.source;
+      if (mode === "sentinel") {
+        elSourceSentinelPanel.classList.add("active");
+        elSourceUploadPanel.classList.remove("active");
+      } else {
+        elSourceUploadPanel.classList.add("active");
+        elSourceSentinelPanel.classList.remove("active");
+      }
     });
   });
 
@@ -813,11 +894,14 @@
   elProbThresh.addEventListener("input", () => {
     elProbThreshVal.textContent = parseFloat(elProbThresh.value).toFixed(2);
   });
+  elS2MaxCloud.addEventListener("input", () => {
+    elS2MaxCloudVal.textContent = elS2MaxCloud.value;
+  });
 
   async function refreshModelAvailability() {
     if (state.customOnnx) {
       elModelStatus.className = "status-box ok";
-      elModelStatus.innerHTML = `Usando arquivo ONNX local carregado: <code>${state.customOnnx.name}</code>`;
+      elModelStatus.innerHTML = `Usando arquivo ONNX local carregado: <code>${escapeHtml(state.customOnnx.name)}</code>`;
       return;
     }
     const key = elModelSelect.value;
@@ -852,18 +936,97 @@
     await refreshModelAvailability();
   });
 
-  function updateFileList(newFiles) {
-    const valid = Array.from(newFiles || []).filter((f) => /\.(tif|tiff)$/i.test(f.name));
-    state.files = valid;
+  function renderFileList() {
     elFileList.innerHTML = "";
-    for (const f of valid) {
+    for (let i = 0; i < state.files.length; i++) {
+      const item = state.files[i];
       const li = document.createElement("li");
-      li.innerHTML = `<span>${f.name}</span><span>${(f.size / 1e6).toFixed(2)} MB</span>`;
+
+      const left = document.createElement("div");
+      left.className = "file-name-wrap";
+
+      const badge = document.createElement("span");
+      badge.className = `file-badge ${item.source === "sentinel" ? "sentinel" : "local"}`;
+      badge.textContent = item.source === "sentinel" ? "Sentinel-2" : "Local";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "file-name-text";
+      nameSpan.title = item.name;
+      nameSpan.textContent = item.name;
+
+      left.appendChild(badge);
+      left.appendChild(nameSpan);
+
+      const right = document.createElement("div");
+      right.className = "file-actions";
+
+      const sizeSpan = document.createElement("span");
+      sizeSpan.textContent = `${(item.size / 1e6).toFixed(1)} MB`;
+      right.appendChild(sizeSpan);
+
+      if (item.blob) {
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "icon-btn";
+        dlBtn.title = "Baixar GeoTIFF novamente";
+        dlBtn.textContent = "↓";
+        dlBtn.addEventListener("click", () => triggerBlobDownload(item.blob, item.name));
+        right.appendChild(dlBtn);
+      }
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "icon-btn danger";
+      rmBtn.title = "Remover da fila";
+      rmBtn.textContent = "×";
+      rmBtn.addEventListener("click", () => {
+        state.files.splice(i, 1);
+        renderFileList();
+      });
+      right.appendChild(rmBtn);
+
+      li.appendChild(left);
+      li.appendChild(right);
       elFileList.appendChild(li);
     }
-    elRunBtn.disabled = valid.length === 0;
+
+    elLoadedCount.textContent = String(state.files.length);
+    elClearFilesBtn.classList.toggle("hidden", state.files.length === 0);
+    elRunBtn.disabled = state.files.length === 0;
   }
 
+  function addLoadedFile(file, source, blob = null) {
+    if (!file) return;
+    const entry = {
+      name: file.name,
+      size: file.size,
+      file,
+      source,
+      blob,
+    };
+    const existingIdx = state.files.findIndex((f) => f.name === file.name);
+    if (existingIdx >= 0) {
+      state.files[existingIdx] = entry;
+    } else {
+      state.files.push(entry);
+    }
+    renderFileList();
+  }
+
+  function appendLocalFiles(newFiles) {
+    const valid = Array.from(newFiles || []).filter((f) => /\.(tif|tiff)$/i.test(f.name));
+    for (const f of valid) {
+      addLoadedFile(f, "local", null);
+    }
+  }
+
+  elClearFilesBtn.addEventListener("click", () => {
+    state.files = [];
+    elTifInput.value = "";
+    renderFileList();
+  });
+
+  // Dropzone de GeoTIFF local
   elDropzone.addEventListener("click", () => elTifInput.click());
   elDropzone.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") elTifInput.click();
@@ -876,9 +1039,286 @@
   elDropzone.addEventListener("drop", (e) => {
     e.preventDefault();
     elDropzone.classList.remove("dragover");
-    updateFileList(e.dataTransfer.files);
+    appendLocalFiles(e.dataTransfer.files);
   });
-  elTifInput.addEventListener("change", (e) => updateFileList(e.target.files));
+  elTifInput.addEventListener("change", (e) => {
+    appendLocalFiles(e.target.files);
+    elTifInput.value = "";
+  });
+
+  // --- Lógica de Polígono e Download Direto Sentinel-2 ---
+  async function handlePolygonFile(file) {
+    if (!file || !global.SentinelDownloader) return;
+    try {
+      elPolyInfo.className = "status-box info";
+      elPolyInfo.classList.remove("hidden");
+      elPolyInfo.textContent = `Lendo polígono ${file.name}...`;
+
+      const roi = await global.SentinelDownloader.parsePolygonFile(file);
+      state.roi = roi;
+
+      const warnLarge = roi.estWidthPx > 3500 || roi.estHeightPx > 3500;
+      elPolyInfo.className = warnLarge ? "status-box warn" : "status-box ok";
+      elPolyInfo.innerHTML =
+        `<strong>${escapeHtml(roi.fileName)}</strong> (${roi.polygons.length} polígono(s))<br>` +
+        `Dimensões aprox.: ${roi.approxWidthKm} × ${roi.approxHeightKm} km (~${roi.approxAreaKm2} km², ~${roi.estWidthPx}×${roi.estHeightPx} px em 10 m)` +
+        (warnLarge
+          ? "<br><small>Área extensa: verifique se não excede o limite de 20 Mpx no navegador.</small>"
+          : "");
+
+      elS2SearchBtn.disabled = false;
+      elS2SearchStatus.classList.add("hidden");
+    } catch (err) {
+      state.roi = null;
+      elS2SearchBtn.disabled = true;
+      elPolyInfo.className = "status-box err";
+      elPolyInfo.classList.remove("hidden");
+      elPolyInfo.textContent = err.message || String(err);
+    }
+  }
+
+  elPolyDropzone.addEventListener("click", () => elPolyInput.click());
+  elPolyDropzone.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") elPolyInput.click();
+  });
+  elPolyDropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    elPolyDropzone.classList.add("dragover");
+  });
+  elPolyDropzone.addEventListener("dragleave", () => elPolyDropzone.classList.remove("dragover"));
+  elPolyDropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    elPolyDropzone.classList.remove("dragover");
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      handlePolygonFile(e.dataTransfer.files[0]);
+    }
+  });
+  elPolyInput.addEventListener("change", (e) => {
+    if (e.target.files && e.target.files[0]) {
+      handlePolygonFile(e.target.files[0]);
+    }
+    elPolyInput.value = "";
+  });
+
+  function setS2DownloadProgress(pct, msg) {
+    elS2DlProgressWrap.classList.remove("hidden");
+    elS2DlProgressFill.style.width = `${Math.min(100, Math.max(0, pct)).toFixed(1)}%`;
+    elS2DlProgressLabel.textContent = msg;
+  }
+
+  function updateSelectedScenesBtn() {
+    const n = state.selectedSceneIds.size;
+    elS2DownloadSelectedBtn.disabled = state.isDownloadingS2 || n === 0;
+    elS2DownloadSelectedBtn.textContent =
+      n > 0 ? `Baixar e Importar Selecionadas (${n})` : "Baixar e Importar Selecionadas";
+  }
+
+  async function downloadAndImportScenes(scenesToDownload) {
+    if (!state.roi || !scenesToDownload || scenesToDownload.length === 0 || state.isDownloadingS2) return;
+    state.isDownloadingS2 = true;
+    updateSelectedScenesBtn();
+    elS2SearchBtn.disabled = true;
+    elS2DlStatus.classList.remove("hidden");
+    elS2DlStatus.className = "status-box info";
+    elS2DlStatus.textContent = `Iniciando download de ${scenesToDownload.length} cena(s) Sentinel-2 L2A...`;
+
+    const allButtons = elS2ScenesList.querySelectorAll(".s2-dl-btn");
+    allButtons.forEach((b) => (b.disabled = true));
+
+    const clipToPolygon = elS2ClipPoly.checked;
+    let okCount = 0;
+    const errors = [];
+
+    try {
+      for (let idx = 0; idx < scenesToDownload.length; idx++) {
+        const scene = scenesToDownload[idx];
+        const basePct = (100 * idx) / scenesToDownload.length;
+        const spanPct = 100 / scenesToDownload.length;
+
+        try {
+          const res = await global.SentinelDownloader.downloadSceneAsGeoTiff(
+            scene,
+            state.roi,
+            { clipToPolygon, ensureProjDef },
+            (frac, msg) => {
+              setS2DownloadProgress(
+                basePct + spanPct * frac,
+                `[${idx + 1}/${scenesToDownload.length}] ${scene.dateStr} (${scene.mgrsTile}): ${msg}`
+              );
+            }
+          );
+
+          triggerBlobDownload(res.blob, res.fileName);
+          addLoadedFile(res.file, "sentinel", res.blob);
+          okCount++;
+        } catch (err) {
+          errors.push(`${scene.dateStr} (${scene.mgrsTile}): ${err.message || err}`);
+        }
+      }
+
+      if (okCount > 0 && errors.length === 0) {
+        setS2DownloadProgress(100, "Download e importação concluídos!");
+        elS2DlStatus.className = "status-box ok";
+        elS2DlStatus.textContent =
+          okCount === 1
+            ? "Cena salva no seu computador e importada automaticamente! Selecione o modelo e clique em Gerar Bordas."
+            : `${okCount} cenas salvas no seu computador e importadas automaticamente! Selecione o modelo e clique em Gerar Bordas.`;
+        elRunStatus.className = "status-box ok";
+        elRunStatus.textContent = `${state.files.length} imagem(ns) pronta(s) na fila. Escolha o modelo ao lado e clique em Gerar Bordas.`;
+      } else if (okCount > 0) {
+        elS2DlStatus.className = "status-box warn";
+        elS2DlStatus.textContent = `${okCount} cena(s) importada(s), mas houve erro em ${errors.length}: ${errors.join(" | ")}`;
+      } else {
+        elS2DlStatus.className = "status-box err";
+        elS2DlStatus.textContent = `Falha no download: ${errors.join(" | ")}`;
+        elS2DlProgressWrap.classList.add("hidden");
+      }
+    } finally {
+      state.isDownloadingS2 = false;
+      elS2SearchBtn.disabled = !state.roi;
+      allButtons.forEach((b) => (b.disabled = false));
+      updateSelectedScenesBtn();
+    }
+  }
+
+  function renderSceneCards() {
+    elS2ScenesList.innerHTML = "";
+    elS2ScenesCount.textContent = `${state.s2Scenes.length} cena(s) encontrada(s) — ordenadas por menor cobertura de nuvens`;
+
+    for (const scene of state.s2Scenes) {
+      const card = document.createElement("article");
+      card.className = "s2-scene-card";
+
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "s2-thumb-wrap";
+
+      if (scene.thumbnailUrl) {
+        const img = document.createElement("img");
+        img.className = "s2-thumb";
+        img.src = scene.thumbnailUrl;
+        img.alt = `Prévia ${scene.dateStr} ${scene.mgrsTile}`;
+        img.loading = "lazy";
+        img.onerror = () => {
+          img.remove();
+          const fb = document.createElement("div");
+          fb.className = "s2-thumb-fallback";
+          fb.textContent = `Sentinel-2 · ${scene.mgrsTile}`;
+          thumbWrap.appendChild(fb);
+        };
+        thumbWrap.appendChild(img);
+      } else {
+        const fb = document.createElement("div");
+        fb.className = "s2-thumb-fallback";
+        fb.textContent = `Sentinel-2 · ${scene.mgrsTile}`;
+        thumbWrap.appendChild(fb);
+      }
+
+      const checkLabel = document.createElement("label");
+      checkLabel.className = "s2-check-label";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = state.selectedSceneIds.has(scene.id);
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.selectedSceneIds.add(scene.id);
+        else state.selectedSceneIds.delete(scene.id);
+        updateSelectedScenesBtn();
+      });
+      const cbTxt = document.createElement("span");
+      cbTxt.textContent = "Selecionar";
+      checkLabel.appendChild(cb);
+      checkLabel.appendChild(cbTxt);
+      thumbWrap.appendChild(checkLabel);
+
+      const meta = document.createElement("div");
+      meta.className = "s2-meta";
+
+      const dateRow = document.createElement("div");
+      dateRow.className = "s2-date-row";
+      const dateSpan = document.createElement("span");
+      dateSpan.textContent = scene.dateStr;
+      const tileSpan = document.createElement("span");
+      tileSpan.className = "s2-tile";
+      tileSpan.textContent = `${scene.platform} · ${scene.mgrsTile}`;
+      dateRow.appendChild(dateSpan);
+      dateRow.appendChild(tileSpan);
+
+      const badges = document.createElement("div");
+      badges.className = "s2-badges";
+
+      const cloudBadge = document.createElement("span");
+      cloudBadge.className =
+        "s2-badge " + (scene.cloudCover <= 10 ? "good" : scene.cloudCover > 30 ? "warn" : "");
+      cloudBadge.textContent = `Nuvens: ${scene.cloudCover.toFixed(1)}%`;
+
+      const covBadge = document.createElement("span");
+      covBadge.className = "s2-badge " + (scene.coveragePct >= 95 ? "good" : "warn");
+      covBadge.textContent = `Cobertura: ${scene.coveragePct.toFixed(0)}%`;
+
+      badges.appendChild(cloudBadge);
+      badges.appendChild(covBadge);
+
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "s2-dl-btn";
+      dlBtn.textContent = "Baixar e Importar (.tif)";
+      dlBtn.addEventListener("click", () => downloadAndImportScenes([scene]));
+
+      meta.appendChild(dateRow);
+      meta.appendChild(badges);
+      meta.appendChild(dlBtn);
+
+      card.appendChild(thumbWrap);
+      card.appendChild(meta);
+      elS2ScenesList.appendChild(card);
+    }
+
+    updateSelectedScenesBtn();
+  }
+
+  elS2SearchBtn.addEventListener("click", async () => {
+    if (!state.roi || !global.SentinelDownloader) return;
+    elS2SearchBtn.disabled = true;
+    elS2SearchStatus.classList.remove("hidden");
+    elS2SearchStatus.className = "status-box info";
+    elS2SearchStatus.textContent = "Consultando catálogo Sentinel-2 L2A...";
+    elS2DlStatus.classList.add("hidden");
+    elS2DlProgressWrap.classList.add("hidden");
+
+    try {
+      const scenes = await global.SentinelDownloader.searchSentinel2Scenes({
+        bbox: state.roi.bbox,
+        startDate: elS2DateStart.value,
+        endDate: elS2DateEnd.value,
+        maxCloud: parseFloat(elS2MaxCloud.value),
+        limit: 30,
+      });
+
+      state.s2Scenes = scenes;
+      state.selectedSceneIds.clear();
+
+      if (scenes.length === 0) {
+        elS2ScenesCard.classList.add("hidden");
+        elS2SearchStatus.className = "status-box warn";
+        elS2SearchStatus.textContent =
+          "Nenhuma cena Sentinel-2 L2A encontrada com esses filtros. Tente ampliar o período ou aumentar a cobertura máxima de nuvens.";
+      } else {
+        elS2SearchStatus.className = "status-box ok";
+        elS2SearchStatus.textContent = `${scenes.length} cena(s) encontrada(s). Escolha uma cena ao lado para baixar e importar automaticamente.`;
+        elS2ScenesCard.classList.remove("hidden");
+        renderSceneCards();
+      }
+    } catch (err) {
+      elS2SearchStatus.className = "status-box err";
+      elS2SearchStatus.textContent = err.message || String(err);
+    } finally {
+      elS2SearchBtn.disabled = !state.roi || state.isDownloadingS2;
+    }
+  });
+
+  elS2DownloadSelectedBtn.addEventListener("click", () => {
+    const selected = state.s2Scenes.filter((s) => state.selectedSceneIds.has(s.id));
+    downloadAndImportScenes(selected);
+  });
 
   async function getOrCreateSession(modelKey) {
     if (state.customOnnx) {
@@ -935,7 +1375,8 @@
       const summaryRows = [];
 
       for (let idx = 0; idx < state.files.length; idx++) {
-        const file = state.files[idx];
+        const item = state.files[idx];
+        const file = item.file;
         const stem = file.name.replace(/\.(tif|tiff)$/i, "");
         const t0 = performance.now();
         const basePct = 5 + (90 * idx) / state.files.length;
@@ -1041,14 +1482,14 @@
       for (const r of summaryRows) {
         const tr = document.createElement("tr");
         tr.innerHTML = `
-          <td>${r.arquivo}</td>
-          <td>${r.status}</td>
-          <td>${r.n_poligonos}</td>
+          <td>${escapeHtml(r.arquivo)}</td>
+          <td>${escapeHtml(r.status)}</td>
+          <td>${escapeHtml(r.n_poligonos)}</td>
           <td>${typeof r.area_km2 === "number" ? r.area_km2.toFixed(4) : ""}</td>
           <td>${typeof r.perimetro_km === "number" ? r.perimetro_km.toFixed(3) : ""}</td>
-          <td>${r.utm_epsg}</td>
-          <td>${r.tempo_s}</td>
-          <td>${r.geojson_saida || "—"}</td>
+          <td>${escapeHtml(r.utm_epsg)}</td>
+          <td>${escapeHtml(r.tempo_s)}</td>
+          <td>${escapeHtml(r.geojson_saida || "—")}</td>
         `;
         elTableBody.appendChild(tr);
       }
@@ -1071,14 +1512,7 @@
 
   elDownloadBtn.addEventListener("click", () => {
     if (!state.lastZipBlob) return;
-    const url = URL.createObjectURL(state.lastZipBlob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "bordas_sentinel2_resultados.zip";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(state.lastZipBlob, "bordas_sentinel2_resultados.zip");
   });
 
   refreshModelAvailability();
