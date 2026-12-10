@@ -4,6 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Delimitação Automática de Bordas — Sentinel-2</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./style.css" />
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js"></script>
@@ -13,9 +16,10 @@
 <body>
   <header class="site-header">
     <div class="container">
+      <div class="header-kicker">Sentinel-2 MSI &middot; Nível 2A &middot; 10 m &middot; WebGIS</div>
       <h1>Delimitação Automática de Bordas de Reservatórios em Imagens Sentinel-2</h1>
       <p class="subtitle">
-        Baixe cenas Sentinel-2 Nível 2A (10 m) diretamente pelo seu polígono (<code>.kml</code>, <code>.kmz</code>, <code>.geojson</code>) ou importe GeoTIFFs locais. Todo o processamento ocorre 100% no navegador via ONNX Runtime Web, gerando polígonos georreferenciados (<code>.geojson</code>) e métricas em UTM local (<code>resumo_bordas.csv</code>).
+        Baixe cenas Sentinel-2 L2A diretamente pelo seu polígono (<code>.kml</code>, <code>.kmz</code>, <code>.geojson</code>) ou importe GeoTIFFs locais. Todo o processamento ocorre localmente no navegador via ONNX Runtime Web, exportando polígonos (<code>.geojson</code>) e métricas em UTM local (<code>resumo_bordas.csv</code>).
       </p>
     </div>
   </header>
@@ -23,12 +27,11 @@
   <main class="container">
     <nav class="tabs" role="tablist">
       <button class="tab-btn active" data-tab="tab-run" type="button">1. Delimitar Bordas</button>
-      <button class="tab-btn" data-tab="tab-about" type="button">2. Sobre o Modelo</button>
+      <button class="tab-btn" data-tab="tab-about" type="button">2. Sobre o Modelo e o Estudo</button>
     </nav>
 
     <!-- ABA 1: WORKSPACE COMPLETO -->
     <section id="tab-run" class="tab-panel active">
-      <!-- LINHA SUPERIOR: ENTRADA DE IMAGENS + CONFIGURAÇÃO DO MODELO -->
       <div class="workspace-top-grid">
         <div class="card">
           <h2>1. Entrada de Imagens</h2>
@@ -114,8 +117,8 @@
             <summary>Opções avançadas de pós-processamento</summary>
             <label class="field-label" for="filter-mode">Filtro espacial de componentes</label>
             <select id="filter-mode" class="select-input">
-              <option value="reservatorio_principal">Reservatório principal + braços ≥ 10% (padrão do artigo)</option>
-              <option value="todos_corpos_dagua">Todos os corpos d'água ≥ área mínima</option>
+              <option value="reservatorio_principal">Reservatório principal + braços &ge; 10% (padrão do artigo)</option>
+              <option value="todos_corpos_dagua">Todos os corpos d'água &ge; área mínima</option>
             </select>
 
             <label class="field-label" for="min-area-ha">Área mínima (hectares): <span id="min-area-val">1.0</span> ha</label>
@@ -222,37 +225,193 @@
       </section>
     </section>
 
-    <!-- ABA 2: SOBRE O MODELO -->
+    <!-- ABA 2: SOBRE O MODELO E RESUMO CIENTÍFICO DO ARTIGO -->
     <section id="tab-about" class="tab-panel">
-      <div class="card">
-        <h2>Base Científica e Produtos Gerados</h2>
-        <p>
-          As arquiteturas disponibilizadas foram treinadas sobre <strong>36 reservatórios brasileiros</strong> distribuídos
-          em três biomas contrastantes (Caatinga, Cerrado e Mata Atlântica; área total de 437,51 km²) e avaliadas em
-          escala regional sobre o reservatório de <strong>Sobradinho</strong> (618,45 km²).
+      <div class="card card-about">
+        <h2>Delimitação Automática de Bordas de Reservatórios por Aprendizado Profundo Multiespectral</h2>
+        <p class="article-lead">
+          Os modelos embarcados nesta ferramenta resultam de um estudo experimental e cartográfico sobre imagens Sentinel-2 MSI Nível 2A (10 m), concebido para superar as limitações de índices espectrais com limiarização de Otsu e classificadores pixel a pixel sob alta turbidez, eutrofização algal, sombras topográficas e bordas urbanas.
         </p>
-        <ul class="notes-list">
-          <li><strong>Attention U-Net (SWIR-6) — Recomendado:</strong> incorpora portões de atenção espacial que filtram ruídos de fundo urbano, sombras topográficas e vegetação ciliar, apresentando a maior robustez fora do bioma de treino (IoU médio <em>zero-shot</em> de 0,935).</li>
-          <li><strong>U-Net (SWIR-6):</strong> arquitetura codificador–decodificador de referência validada em Sobradinho com IoU de 0,9875 e desvio líquido de área de +0,244%.</li>
-          <li><strong>Bandas utilizadas (SWIR-6, 10 m):</strong> <code>B4</code> (Red), <code>B3</code> (Green), <code>B2</code> (Blue), <code>B8</code> (NIR), <code>B11</code> (SWIR1) e <code>B12</code> (SWIR2), com detecção automática de ordem e normalização radiométrica.</li>
-          <li><strong>Download direto Sentinel-2 L2A:</strong> consulta o catálogo público STAC Element84 Earth Search e lê apenas a janela recortada pelo polígono diretamente dos Cloud-Optimized GeoTIFFs (AWS Open Data), harmonizando o offset radiométrico BOA (Baseline 04.00+).</li>
-          <li><strong>Privacidade e custo zero:</strong> todo o processamento ocorre no navegador do usuário via WebAssembly (<code>onnxruntime-web</code>), sem envio de imagens para servidores externos.</li>
-        </ul>
 
-        <h3>Estrutura dos arquivos gerados</h3>
-        <p>
-          Cada imagem gera um arquivo <code>&lt;nome&gt;_borda.geojson</code> em coordenadas geográficas WGS84 (<code>EPSG:4326</code>)
-          compatível diretamente com QGIS, ArcGIS e Python/GeoPandas, preservando ilhas internas como anéis negativos e contendo os atributos
-          <code>id_imagem</code>, <code>modelo</code>, <code>utm_epsg</code>, <code>area_m2</code>, <code>area_km2</code>,
-          <code>perimetro_m</code> e <code>perimetro_km</code> calculados na respectiva zona UTM local. Caso deseje converter para GeoPackage (<code>.gpkg</code>),
-          basta arrastar o <code>.geojson</code> no QGIS e escolher <em>Exportar → Salvar feições como → GeoPackage</em>.
-        </p>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-value">36 + 1</div>
+            <div class="kpi-label">Reservatórios Brasileiros</div>
+            <div class="kpi-sub">437,51 km² (benchmark) + 618,45 km² (Sobradinho)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">0,934 / 16,6 m</div>
+            <div class="kpi-label">IoU Médio / ASSD Mediana</div>
+            <div class="kpi-sub">Attention U-Net em validação 5-fold sem vazamento</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">0,935 IoU</div>
+            <div class="kpi-label">Transferência Zero-Shot</div>
+            <div class="kpi-sub">Treino na Caatinga aplicado ao Cerrado e Mata Atlântica</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">0,9875 IoU</div>
+            <div class="kpi-label">Validação em Sobradinho</div>
+            <div class="kpi-sub">Desvio líquido de área +0,244% (ASSD 33,04 m)</div>
+          </div>
+        </div>
+
+        <div class="article-section">
+          <h3>Área de Estudo, Composição Espectral e Validação Espacial</h3>
+          <p>
+            O benchmark reúne <strong>36 reservatórios de referência</strong> em nove estados brasileiros distribuídos em três biomas contrastantes: <strong>Caatinga</strong> (<em>n</em> = 16; área mediana de 0,82 km²; razão perímetro/área mediana de 11,72 km/km²), <strong>Cerrado</strong> (<em>n</em> = 10; até 128,42 km², incluindo mananciais dendríticos e urbanos) e <strong>Mata Atlântica</strong> (<em>n</em> = 10; relevo acidentado, sombreamento florestal e áreas eutrofizadas), totalizando 437,51 km² de lâmina d'água e 2.247,88 km de contorno de verdade terrestre fotointerpretada sobre as mesmas cenas Sentinel-2.
+          </p>
+          <p>
+            Cada cena utiliza a pilha de 6 bandas <strong>SWIR-6</strong> em resolução de 10 m: <code>B4</code> (Red), <code>B3</code> (Green), <code>B2</code> (Blue), <code>B8</code> (NIR), <code>B11</code> (SWIR1) e <code>B12</code> (SWIR2). Para impedir vazamento espacial por autocorrelação, a partição seguiu validação cruzada estratificada e agrupada por sistema hídrico (<code>StratifiedGroupKFold</code>, 5 <em>folds</em>), com métricas posicionais projetadas em UTM local WGS84 e inferência não-paramétrica pelos testes de Friedman e Wilcoxon com correção de Holm-Bonferroni.
+          </p>
+        </div>
+
+        <div class="article-section">
+          <h3>Desempenho Comparativo no Benchmark Multi-Bioma (<em>n</em> = 36, 5 <em>Folds</em>)</h3>
+          <div class="table-scroll">
+            <table class="sci-table">
+              <thead>
+                <tr>
+                  <th>Método</th>
+                  <th>IoU Média &plusmn; DP</th>
+                  <th>IoU Mediana</th>
+                  <th>MCC</th>
+                  <th>ASSD Med. (m)</th>
+                  <th>HD95 Med. (m)</th>
+                  <th>BF1@10m</th>
+                  <th>Viés &Delta;Área Med.</th>
+                  <th>|&Delta;Perím| Med.</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="row-highlight">
+                  <td>Attention U-Net (SWIR-6)</td>
+                  <td>0,934 &plusmn; 0,064</td>
+                  <td>0,952</td>
+                  <td>0,958</td>
+                  <td>16,6</td>
+                  <td>45,9</td>
+                  <td>0,820</td>
+                  <td>&minus;0,10%</td>
+                  <td>6,72%</td>
+                </tr>
+                <tr class="row-highlight">
+                  <td>U-Net (SWIR-6)</td>
+                  <td>0,933 &plusmn; 0,063</td>
+                  <td>0,955</td>
+                  <td>0,958</td>
+                  <td>18,7</td>
+                  <td>74,4</td>
+                  <td>0,831</td>
+                  <td>+0,30%</td>
+                  <td>7,39%</td>
+                </tr>
+                <tr>
+                  <td>DeepLabV3+ (SWIR-6)</td>
+                  <td>0,933 &plusmn; 0,062</td>
+                  <td>0,953</td>
+                  <td>0,958</td>
+                  <td>16,5</td>
+                  <td>50,0</td>
+                  <td>0,818</td>
+                  <td>&minus;0,46%</td>
+                  <td>7,28%</td>
+                </tr>
+                <tr>
+                  <td>Random Forest (SWIR-6)</td>
+                  <td>0,925 &plusmn; 0,067</td>
+                  <td>0,943</td>
+                  <td>0,952</td>
+                  <td>21,8</td>
+                  <td>60,8</td>
+                  <td>0,780</td>
+                  <td>+2,87%</td>
+                  <td>14,56%</td>
+                </tr>
+                <tr>
+                  <td>NDWI + Otsu</td>
+                  <td>0,884 &plusmn; 0,078</td>
+                  <td>0,903</td>
+                  <td>0,925</td>
+                  <td>26,2</td>
+                  <td>122,5</td>
+                  <td>0,584</td>
+                  <td>&minus;6,08%</td>
+                  <td>13,38%</td>
+                </tr>
+                <tr>
+                  <td>AWEIsh + Otsu</td>
+                  <td>0,865 &plusmn; 0,125</td>
+                  <td>0,897</td>
+                  <td>0,912</td>
+                  <td>71,1</td>
+                  <td>764,4</td>
+                  <td>0,619</td>
+                  <td>+6,58%</td>
+                  <td>20,56%</td>
+                </tr>
+                <tr>
+                  <td>MNDWI + Otsu</td>
+                  <td>0,841 &plusmn; 0,119</td>
+                  <td>0,881</td>
+                  <td>0,888</td>
+                  <td>42,3</td>
+                  <td>217,6</td>
+                  <td>0,449</td>
+                  <td>&minus;5,68%</td>
+                  <td>15,96%</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="article-section">
+          <h3>Principais Achados do Estudo</h3>
+          <div class="two-col-notes">
+            <div class="note-panel">
+              <h4>Superioridade sobre Índices e Áreas Urbanas</h4>
+              <p>
+                As redes convolucionais superaram estatisticamente todos os índices com Otsu em IoU (<em>p</em><sub>holm</sub> &le; 9,90&times;10<sup>&minus;5</sup>) e ASSD (<em>p</em><sub>holm</sub> &le; 0,0144), além de superarem o Random Forest em IoU (<em>p</em><sub>holm</sub> &le; 0,0494) reduzindo o erro mediano de perímetro pela metade. Em reservatórios urbanos e eutrofizados, mantiveram IoU entre 0,963 e 0,975 — destacando-se a Lagoa da Pampulha (0,934/0,926 contra 0,634 no NDWI+Otsu).
+              </p>
+            </div>
+            <div class="note-panel">
+              <h4>Generalização Zero-Shot Interbioma</h4>
+              <p>
+                Quando treinadas apenas nos 16 açudes da Caatinga e testadas diretamente em 20 reservatórios do Cerrado e Mata Atlântica, a <strong>Attention U-Net</strong> alcançou a maior estabilidade fora de domínio (IoU = 0,935; Mata Atlântica = 0,927 contra 0,864 da U-Net e 0,537 do DeepLabV3+). O treino multi-bioma reduziu a ASSD na Mata Atlântica em 52% (63,8 para 30,6 m) e elevou o BF1@10m para 0,898.
+              </p>
+            </div>
+            <div class="note-panel">
+              <h4>Estudo de Ablação Controlado (<em>n</em> = 36)</h4>
+              <p>
+                A inclusão das bandas infravermelhas elevou o IoU em +9,8 a +10,2 p.p. em relação ao espectro RGB sem exigir pré-cálculo de índices normalizados (SWIR-6 equivalente a SWIR-8). No pós-processamento, o filtro morfológico <em>close+open</em> com kernel 3&times;3 reduziu a ASSD média (60,0 para 58,1 m), enquanto o kernel 5&times;5 erodiu reentrâncias naturais em 30 dos 36 reservatórios.
+              </p>
+            </div>
+            <div class="note-panel">
+              <h4>Validação Externa em Sobradinho (618,45 km²)</h4>
+              <p>
+                Aplicada a uma cena independente de 4.120 &times; 4.120 pixels (~41,2 &times; 41,2 km), a <strong>U-Net (SWIR-6)</strong> treinada nos 36 reservatórios atingiu IoU = 0,9875, F1 = 0,9937, MCC = 0,9900, ASSD = 33,04 m, desvio líquido de área de +0,244% (+1,51 km²) e vazão de 0,0063 s/km², confirmando aderência direta a rotinas de curvas cota–área–volume.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="article-section">
+          <h3>Implementação Operacional nesta Aplicação</h3>
+          <ul class="notes-list">
+            <li><strong>Download direto Sentinel-2 L2A:</strong> consulta o catálogo público STAC Element84 Earth Search, detecta todos os <em>tiles</em> MGRS necessários para cobrir polígonos extensos ou em fronteira de órbita, lê apenas as janelas recortadas dos Cloud-Optimized GeoTIFFs (AWS Open Data), harmoniza o offset radiométrico BOA (Baseline 04.00+) e subdivide automaticamente cenas acima de 25 Mpx em blocos alinhados.</li>
+            <li><strong>Inferência 100% local e estrutura de saída:</strong> o processamento ocorre no navegador via WebAssembly (<code>onnxruntime-web</code>) com mesclagem por janela deslizante de 64&times;64 pixels (passo 32), pós-processamento 3&times;3 e vetorização topológica preservando ilhas internas como anéis negativos.</li>
+            <li><strong>Produtos exportados:</strong> cada cena gera <code>&lt;nome&gt;_borda.geojson</code> em WGS84 (<code>EPSG:4326</code>) com atributos <code>id_imagem</code>, <code>modelo</code>, <code>utm_epsg</code>, <code>area_m2</code>, <code>area_km2</code>, <code>perimetro_m</code> e <code>perimetro_km</code> calculados na zona UTM local, acompanhado da planilha consolidada <code>resumo_bordas.csv</code>.</li>
+          </ul>
+        </div>
       </div>
     </section>
   </main>
 
-  <footer class="site-footer container">
-    <p>GPHIDRO, Lucas H. Costa &middot; &copy; 2026. All rights reserved.</p>
+  <footer class="site-footer">
+    <div class="container">
+      <p>GPHIDRO, Lucas H. Costa &middot; &copy; 2026. All rights reserved.</p>
+    </div>
   </footer>
 
   <script src="./sentinel.js"></script>
