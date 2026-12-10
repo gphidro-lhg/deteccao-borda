@@ -669,7 +669,7 @@
     if (outW * outH > maxPixels) {
       throw new Error(
         `Área recortada muito grande (${outW}×${outH} px = ${(outW * outH / 1e6).toFixed(1)} Mpx; ` +
-          `limite no navegador: ${(maxPixels / 1e6).toFixed(0)} Mpx). Para áreas extensas, use o script GEE na aba 2.`
+          `limite no navegador: ${(maxPixels / 1e6).toFixed(0)} Mpx). Reduza o polígono ou divida a área de estudo em partes menores.`
       );
     }
 

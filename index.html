@@ -3,10 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Delimitação de Bordas Sentinel-2 — GPHIDRO</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <title>Delimitação Automática de Bordas — Sentinel-2</title>
   <link rel="stylesheet" href="./style.css" />
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js"></script>
@@ -16,15 +13,9 @@
 <body>
   <header class="site-header">
     <div class="container">
-      <div class="header-brand">
-        <a href="https://gphidro.com.br/" target="_blank" rel="noopener" class="brand-link" title="Visitar site oficial do GPHIDRO">
-          <img src="./assets/gphidro-logo-branco.png" alt="GPHIDRO — Grupo de Pesquisa em Hidrografia" class="header-logo" />
-        </a>
-        <span class="brand-badge">Grupo de Pesquisa em Hidrografia · UFV</span>
-      </div>
       <h1>Delimitação Automática de Bordas de Reservatórios em Imagens Sentinel-2</h1>
       <p class="subtitle">
-        Baixe cenas Sentinel-2 Nível 2A (10 m) diretamente pelo seu polígono (<code>.kml</code>, <code>.kmz</code>, <code>.geojson</code>) ou importe seus GeoTIFFs locais. Todo o processamento ocorre 100% no navegador via ONNX Runtime Web, gerando polígonos (<code>.geojson</code>) e métricas em UTM local (<code>resumo_bordas.csv</code>).
+        Baixe cenas Sentinel-2 Nível 2A (10 m) diretamente pelo seu polígono (<code>.kml</code>, <code>.kmz</code>, <code>.geojson</code>) ou importe GeoTIFFs locais. Todo o processamento ocorre 100% no navegador via ONNX Runtime Web, gerando polígonos georreferenciados (<code>.geojson</code>) e métricas em UTM local (<code>resumo_bordas.csv</code>).
       </p>
     </div>
   </header>
@@ -32,18 +23,18 @@
   <main class="container">
     <nav class="tabs" role="tablist">
       <button class="tab-btn active" data-tab="tab-run" type="button">1. Delimitar Bordas</button>
-      <button class="tab-btn" data-tab="tab-gee" type="button">2. Bandas e Script GEE</button>
-      <button class="tab-btn" data-tab="tab-about" type="button">3. Sobre o Modelo e o GPHIDRO</button>
+      <button class="tab-btn" data-tab="tab-about" type="button">2. Sobre o Modelo</button>
     </nav>
 
-    <!-- ABA 1: EXECUTAR -->
+    <!-- ABA 1: WORKSPACE COMPLETO -->
     <section id="tab-run" class="tab-panel active">
-      <div class="grid-layout">
-        <aside class="card controls-card">
+      <!-- LINHA SUPERIOR: ENTRADA DE IMAGENS + CONFIGURAÇÃO DO MODELO -->
+      <div class="workspace-top-grid">
+        <div class="card">
           <h2>1. Entrada de Imagens</h2>
 
           <div class="source-toggle" role="group" aria-label="Modo de entrada de imagens">
-            <button class="source-btn active" data-source="sentinel" type="button">Baixar do Sentinel-2 (KML)</button>
+            <button class="source-btn active" data-source="sentinel" type="button">Baixar do Sentinel-2 (Polígono)</button>
             <button class="source-btn" data-source="upload" type="button">Importar GeoTIFF (.tif)</button>
           </div>
 
@@ -58,7 +49,7 @@
 
             <div id="poly-info" class="status-box info hidden"></div>
 
-            <div class="date-grid">
+            <div class="filters-row">
               <div>
                 <label class="field-label" for="s2-date-start">Data inicial</label>
                 <input id="s2-date-start" type="date" class="text-input" />
@@ -67,21 +58,24 @@
                 <label class="field-label" for="s2-date-end">Data final</label>
                 <input id="s2-date-end" type="date" class="text-input" />
               </div>
+              <div>
+                <label class="field-label" for="s2-max-cloud">
+                  Nuvens máx.: <span id="s2-max-cloud-val">20</span>%
+                </label>
+                <input id="s2-max-cloud" type="range" min="0" max="100" step="5" value="20" class="range-input" />
+              </div>
             </div>
 
-            <label class="field-label" for="s2-max-cloud">
-              Cobertura máxima de nuvens na cena: <span id="s2-max-cloud-val">20</span>%
-            </label>
-            <input id="s2-max-cloud" type="range" min="0" max="100" step="5" value="20" class="range-input" />
+            <div class="search-action-row">
+              <label class="checkbox-row" for="s2-clip-poly">
+                <input id="s2-clip-poly" type="checkbox" checked />
+                <span>Recortar imagem pelo polígono (clip)</span>
+              </label>
 
-            <label class="checkbox-row" for="s2-clip-poly">
-              <input id="s2-clip-poly" type="checkbox" checked />
-              <span>Recortar imagem pelo polígono (clip)</span>
-            </label>
-
-            <button id="s2-search-btn" class="secondary-action-btn" type="button" disabled>
-              Buscar Cenas Sentinel-2
-            </button>
+              <button id="s2-search-btn" class="secondary-action-btn" type="button" disabled>
+                Buscar Cenas Sentinel-2
+              </button>
+            </div>
 
             <div id="s2-search-status" class="status-box neutral hidden"></div>
           </div>
@@ -95,16 +89,16 @@
               <input id="tif-input" type="file" accept=".tif,.tiff" multiple hidden />
             </div>
           </div>
+        </div>
 
-          <!-- FILA COMPARTILHADA DE IMAGENS CARREGADAS -->
+        <aside class="card run-config-card">
+          <h2>2. Fila, Modelo e Execução</h2>
+
           <div class="queue-header">
             <span class="field-label queue-title">Imagens prontas para segmentação <span id="loaded-count" class="count-pill">0</span></span>
             <button id="clear-files-btn" class="link-btn hidden" type="button">Limpar</button>
           </div>
           <ul id="file-list" class="file-list"></ul>
-
-          <hr class="section-divider" />
-          <h2>2. Modelo e Execução</h2>
 
           <label class="field-label" for="model-select">Modelo de Segmentação</label>
           <select id="model-select" class="select-input">
@@ -115,12 +109,6 @@
           <div id="model-status-box" class="status-box info">
             Verificando modelos disponíveis em <code>./models/</code>...
           </div>
-
-          <details class="advanced-box">
-            <summary>Carregar arquivo <code>.onnx</code> local (opcional)</summary>
-            <p class="hint">Útil para testar localmente antes de subir os pesos para <code>docs/models/</code> no GitHub.</p>
-            <input id="custom-onnx-input" type="file" accept=".onnx" class="file-input-sm" />
-          </details>
 
           <details class="advanced-box">
             <summary>Opções avançadas de pós-processamento</summary>
@@ -137,159 +125,88 @@
             <input id="prob-thresh" type="range" min="0.10" max="0.90" step="0.05" value="0.50" class="range-input" />
           </details>
 
+          <details class="advanced-box">
+            <summary>Carregar arquivo <code>.onnx</code> local (opcional)</summary>
+            <p class="hint">Útil para testar pesos locais antes de publicar na pasta <code>models/</code>.</p>
+            <input id="custom-onnx-input" type="file" accept=".onnx" class="file-input-sm" />
+          </details>
+
           <button id="run-btn" class="primary-btn" type="button" disabled>
             Gerar Bordas (.geojson + .csv)
           </button>
         </aside>
-
-        <div class="results-column">
-          <!-- CARD DE CENAS SENTINEL-2 ENCONTRADAS -->
-          <section id="s2-scenes-card" class="card hidden">
-            <div class="scenes-card-header">
-              <div>
-                <h2>Cenas Sentinel-2 L2A Disponíveis</h2>
-                <p id="s2-scenes-count" class="scenes-sub">0 cenas encontradas</p>
-              </div>
-              <button id="s2-download-selected-btn" class="download-btn" type="button" disabled>
-                Baixar e Importar Selecionadas
-              </button>
-            </div>
-
-            <div id="s2-dl-progress-wrap" class="progress-wrap hidden">
-              <div class="progress-bar-bg">
-                <div id="s2-dl-progress-fill" class="progress-bar-fill" style="width: 0%"></div>
-              </div>
-              <p id="s2-dl-progress-label" class="progress-label">Preparando download...</p>
-            </div>
-
-            <div id="s2-dl-status" class="status-box neutral hidden"></div>
-
-            <div id="s2-scenes-list" class="s2-scenes-grid"></div>
-          </section>
-
-          <!-- CARD DE RESULTADOS DA INFERÊNCIA -->
-          <section class="card results-card">
-            <h2>Resultados da Delimitação</h2>
-            <div id="run-status" class="status-box neutral">
-              Baixe uma cena Sentinel-2 pelo seu polígono ou importe arquivos <code>.tif</code> ao lado e clique em <strong>Gerar Bordas</strong>. Seus dados não saem do navegador.
-            </div>
-
-            <div id="progress-wrap" class="progress-wrap hidden">
-              <div class="progress-bar-bg">
-                <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
-              </div>
-              <p id="progress-label" class="progress-label">Preparando...</p>
-            </div>
-
-            <div id="download-wrap" class="download-wrap hidden">
-              <button id="download-zip-btn" class="download-btn" type="button">
-                Baixar Resultados Completos (.zip com .geojson e resumo_bordas.csv)
-              </button>
-            </div>
-
-            <div id="gallery" class="gallery"></div>
-
-            <div id="table-wrap" class="table-wrap hidden">
-              <h3>Tabela Resumo (Projeção UTM Local WGS84)</h3>
-              <div class="table-scroll">
-                <table id="summary-table">
-                  <thead>
-                    <tr>
-                      <th>Arquivo</th>
-                      <th>Status</th>
-                      <th>Polígonos</th>
-                      <th>Área (km²)</th>
-                      <th>Perímetro (km)</th>
-                      <th>UTM EPSG</th>
-                      <th>Tempo (s)</th>
-                      <th>Saída</th>
-                    </tr>
-                  </thead>
-                  <tbody></tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-        </div>
       </div>
+
+      <!-- LINHA DO MEIO: CENAS SENTINEL-2 ENCONTRADAS (LARGURA TOTAL) -->
+      <section id="s2-scenes-card" class="card workspace-section hidden">
+        <div class="scenes-card-header">
+          <div>
+            <h2>Cenas Sentinel-2 L2A Disponíveis</h2>
+            <p id="s2-scenes-count" class="scenes-sub">0 cenas encontradas</p>
+          </div>
+          <button id="s2-download-selected-btn" class="download-btn" type="button" disabled>
+            Baixar e Importar Selecionadas
+          </button>
+        </div>
+
+        <div id="s2-dl-progress-wrap" class="progress-wrap hidden">
+          <div class="progress-bar-bg">
+            <div id="s2-dl-progress-fill" class="progress-bar-fill" style="width: 0%"></div>
+          </div>
+          <p id="s2-dl-progress-label" class="progress-label">Preparando download...</p>
+        </div>
+
+        <div id="s2-dl-status" class="status-box neutral hidden"></div>
+
+        <div id="s2-scenes-list" class="s2-scenes-grid"></div>
+      </section>
+
+      <!-- LINHA INFERIOR: RESULTADOS DA DELIMITAÇÃO (LARGURA TOTAL) -->
+      <section class="card results-card workspace-section">
+        <h2>Resultados da Delimitação</h2>
+        <div id="run-status" class="status-box neutral">
+          Baixe uma cena Sentinel-2 pelo seu polígono ou importe arquivos <code>.tif</code> acima e clique em <strong>Gerar Bordas</strong>. Seus dados não saem do navegador.
+        </div>
+
+        <div id="progress-wrap" class="progress-wrap hidden">
+          <div class="progress-bar-bg">
+            <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
+          </div>
+          <p id="progress-label" class="progress-label">Preparando...</p>
+        </div>
+
+        <div id="download-wrap" class="download-wrap hidden">
+          <button id="download-zip-btn" class="download-btn" type="button">
+            Baixar Resultados Completos (.zip com .geojson e resumo_bordas.csv)
+          </button>
+        </div>
+
+        <div id="gallery" class="gallery"></div>
+
+        <div id="table-wrap" class="table-wrap hidden">
+          <h3>Tabela Resumo (Projeção UTM Local WGS84)</h3>
+          <div class="table-scroll">
+            <table id="summary-table">
+              <thead>
+                <tr>
+                  <th>Arquivo</th>
+                  <th>Status</th>
+                  <th>Polígonos</th>
+                  <th>Área (km²)</th>
+                  <th>Perímetro (km)</th>
+                  <th>UTM EPSG</th>
+                  <th>Tempo (s)</th>
+                  <th>Saída</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </section>
 
-    <!-- ABA 2: GEE -->
-    <section id="tab-gee" class="tab-panel">
-      <div class="card">
-        <div class="status-box info">
-          <strong>Novidade:</strong> Você já pode baixar as cenas Sentinel-2 com as 6 bandas exatas diretamente na aba <strong>1. Delimitar Bordas → Baixar do Sentinel-2 (KML)</strong>, sem precisar de conta no Google Earth Engine. Use o script abaixo apenas se precisar de mosaicos extensos ou exportação em lote pelo Drive.
-        </div>
-
-        <h2>Especificação das Bandas Sentinel-2 Nível 2A (10 m)</h2>
-        <p>
-          O modelo foi calibrado sobre reflectância de superfície Sentinel-2 Nível 2A (<code>COPERNICUS/S2_SR_HARMONIZED</code>)
-          reamostrada para <strong>10 metros</strong>. Utilize exatamente estas 6 bandas:
-        </p>
-        <div class="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Ordem Padrão</th>
-                <th>Código Sentinel-2</th>
-                <th>Nome Espectral</th>
-                <th>Resolução Nativa</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr><td>1</td><td><code>B4</code></td><td>Red</td><td>10 m</td></tr>
-              <tr><td>2</td><td><code>B3</code></td><td>Green</td><td>10 m</td></tr>
-              <tr><td>3</td><td><code>B2</code></td><td>Blue</td><td>10 m</td></tr>
-              <tr><td>4</td><td><code>B8</code></td><td>NIR</td><td>10 m</td></tr>
-              <tr><td>5</td><td><code>B11</code></td><td>SWIR1</td><td>20 m → 10 m</td></tr>
-              <tr><td>6</td><td><code>B12</code></td><td>SWIR2</td><td>20 m → 10 m</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <ul class="notes-list">
-          <li><strong>Reordenação automática:</strong> se o GeoTIFF possuir descrições de banda nos metadados GDAL (ex.: <code>B2, B3, B4, B8, B11, B12</code>), o site reordena os canais automaticamente.</li>
-          <li><strong>Compatibilidade com 8 bandas:</strong> arquivos exportados com a pilha de 8 bandas do projeto (<code>B4, B3, B2, B8, B5, B1, B11, B12</code>) também funcionam diretamente.</li>
-          <li><strong>Escala radiométrica automática:</strong> detecta automaticamente inteiros L2A (<code>0–10000</code>) ou reflectância já normalizada (<code>0–1</code>).</li>
-        </ul>
-
-        <div class="code-header">
-          <h3>Script alternativo para Google Earth Engine (<code>code.earthengine.google.com</code>)</h3>
-          <button id="copy-gee-btn" class="secondary-btn" type="button">Copiar script</button>
-        </div>
-        <pre id="gee-code" class="code-block"><code>// === EXPORTAÇÃO SENTINEL-2 L2A (SWIR-6, 10 m) PARA DELIMITAÇÃO DE BORDAS ===
-var roi = geometry; // Desenhe um polígono sobre o reservatório no GEE
-var dataInicio = '2024-05-01';
-var dataFim    = '2024-10-31';
-var nomeArquivo = 'meu_reservatorio_s2';
-
-var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
-  .filterBounds(roi)
-  .filterDate(dataInicio, dataFim)
-  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 10))
-  .sort('CLOUDY_PIXEL_PERCENTAGE');
-
-var imagem = ee.Image(s2.first())
-  .select(['B4', 'B3', 'B2', 'B8', 'B11', 'B12'])
-  .clip(roi)
-  .toUint16(); // Mantém escala L2A (0-10000) com nomes de bandas preservados
-
-Map.centerObject(roi, 12);
-Map.addLayer(imagem, {bands: ['B4', 'B3', 'B2'], min: 0, max: 3000}, 'Sentinel-2 RGB');
-
-Export.image.toDrive({
-  image: imagem,
-  description: nomeArquivo,
-  folder: 'entrada_usuario',
-  fileNamePrefix: nomeArquivo,
-  region: roi,
-  scale: 10,
-  maxPixels: 1e13,
-  fileFormat: 'GeoTIFF'
-});</code></pre>
-      </div>
-    </section>
-
-    <!-- ABA 3: SOBRE -->
+    <!-- ABA 2: SOBRE O MODELO -->
     <section id="tab-about" class="tab-panel">
       <div class="card">
         <h2>Base Científica e Produtos Gerados</h2>
@@ -301,7 +218,8 @@ Export.image.toDrive({
         <ul class="notes-list">
           <li><strong>Attention U-Net (SWIR-6) — Recomendado:</strong> incorpora portões de atenção espacial que filtram ruídos de fundo urbano, sombras topográficas e vegetação ciliar, apresentando a maior robustez fora do bioma de treino (IoU médio <em>zero-shot</em> de 0,935).</li>
           <li><strong>U-Net (SWIR-6):</strong> arquitetura codificador–decodificador de referência validada em Sobradinho com IoU de 0,9875 e desvio líquido de área de +0,244%.</li>
-          <li><strong>Download direto Sentinel-2 L2A:</strong> consulta o catálogo público STAC Element84 Earth Search e lê apenas a janela recortada pelo polígono do usuário diretamente dos Cloud-Optimized GeoTIFFs (AWS Open Data), harmonizando o offset radiométrico BOA (Baseline 04.00+).</li>
+          <li><strong>Bandas utilizadas (SWIR-6, 10 m):</strong> <code>B4</code> (Red), <code>B3</code> (Green), <code>B2</code> (Blue), <code>B8</code> (NIR), <code>B11</code> (SWIR1) e <code>B12</code> (SWIR2), com detecção automática de ordem e normalização radiométrica.</li>
+          <li><strong>Download direto Sentinel-2 L2A:</strong> consulta o catálogo público STAC Element84 Earth Search e lê apenas a janela recortada pelo polígono diretamente dos Cloud-Optimized GeoTIFFs (AWS Open Data), harmonizando o offset radiométrico BOA (Baseline 04.00+).</li>
           <li><strong>Privacidade e custo zero:</strong> todo o processamento ocorre no navegador do usuário via WebAssembly (<code>onnxruntime-web</code>), sem envio de imagens para servidores externos.</li>
         </ul>
 
@@ -313,72 +231,12 @@ Export.image.toDrive({
           <code>perimetro_m</code> e <code>perimetro_km</code> calculados na respectiva zona UTM local. Caso deseje converter para GeoPackage (<code>.gpkg</code>),
           basta arrastar o <code>.geojson</code> no QGIS e escolher <em>Exportar → Salvar feições como → GeoPackage</em>.
         </p>
-
-        <h3>Sobre o GPHIDRO — Grupo de Pesquisa em Hidrografia</h3>
-        <p>
-          Fundado em 2018 na <strong>Universidade Federal de Viçosa (UFV)</strong>, o <strong>GPHIDRO</strong> atua na pesquisa científica,
-          capacitação técnica e desenvolvimento de soluções aplicadas em levantamentos hidrográficos, batimetria (SBES e MBES),
-          sonografia, perfilagem de subfundo e sensoriamento remoto de recursos hídricos.
-        </p>
-        <p>
-          Saiba mais sobre projetos, publicações e treinamentos em <a href="https://gphidro.com.br/" target="_blank" rel="noopener">gphidro.com.br</a>.
-        </p>
       </div>
     </section>
   </main>
 
-  <footer class="site-footer">
-    <div class="container">
-      <div class="footer-grid">
-        <div class="footer-col">
-          <a href="https://gphidro.com.br/" target="_blank" rel="noopener">
-            <img src="./assets/gphidro-logo-branco.png" alt="GPHIDRO" class="footer-logo" />
-          </a>
-          <p class="footer-title">Grupo de Pesquisa em Hidrografia (GPHIDRO)</p>
-          <p class="footer-text">
-            Universidade Federal de Viçosa<br />
-            Centro de Ciências Exatas, Sala 210B · Viçosa/MG
-          </p>
-          <p class="footer-text">
-            <a href="https://gphidro.com.br/" target="_blank" rel="noopener">https://gphidro.com.br/</a>
-          </p>
-        </div>
-
-        <div class="footer-col">
-          <h4>Contato</h4>
-          <ul class="footer-links">
-            <li>
-              <strong>E-mail:</strong>
-              <a href="mailto:gphidro.ufv@gmail.com">gphidro.ufv@gmail.com</a>
-            </li>
-            <li>
-              <strong>Telefone / WhatsApp:</strong>
-              <a href="https://api.whatsapp.com/send?phone=5531971250597&text=Ol%C3%A1%2C+gostaria+de+falar+com+o+GPHIDRO" target="_blank" rel="noopener">(31) 9 7125-0597</a>
-            </li>
-          </ul>
-          <div class="social-links">
-            <a href="https://www.instagram.com/gphidro/" target="_blank" rel="noopener">Instagram</a>
-            <a href="https://www.linkedin.com/in/gphidro/" target="_blank" rel="noopener">LinkedIn</a>
-            <a href="https://www.facebook.com/gphidro" target="_blank" rel="noopener">Facebook</a>
-          </div>
-        </div>
-
-        <div class="footer-col">
-          <h4>Dados &amp; Tecnologia</h4>
-          <p class="footer-text">
-            Imagens Sentinel-2 L2A via catálogo STAC público (Element84 Earth Search / AWS Open Data).
-          </p>
-          <p class="footer-text">
-            Processamento geoespacial 100% client-side com ONNX Runtime Web, GeoTIFF.js, Proj4js e JSZip.
-          </p>
-        </div>
-      </div>
-
-      <div class="footer-bottom">
-        <span>Autoria: <strong>GPHIDRO</strong> · <strong>Lucas H. Costa</strong></span>
-        <span>&copy; 2026 GPHIDRO, Lucas H. Costa. All rights reserved.</span>
-      </div>
-    </div>
+  <footer class="site-footer container">
+    <p>GPHIDRO, Lucas H. Costa &middot; &copy; 2026. All rights reserved.</p>
   </footer>
 
   <script src="./sentinel.js"></script>

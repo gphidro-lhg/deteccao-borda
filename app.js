@@ -880,14 +880,6 @@
     });
   });
 
-  document.getElementById("copy-gee-btn").addEventListener("click", async () => {
-    const codeText = document.getElementById("gee-code").innerText;
-    await navigator.clipboard.writeText(codeText);
-    const btn = document.getElementById("copy-gee-btn");
-    btn.textContent = "Copiado!";
-    setTimeout(() => (btn.textContent = "Copiar script"), 1800);
-  });
-
   elMinArea.addEventListener("input", () => {
     elMinAreaVal.textContent = parseFloat(elMinArea.value).toFixed(1);
   });
