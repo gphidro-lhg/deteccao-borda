@@ -1065,7 +1065,7 @@
         `<strong>${escapeHtml(roi.fileName)}</strong> (${roi.polygons.length} polígono(s))<br>` +
         `Dimensões aprox.: ${roi.approxWidthKm} × ${roi.approxHeightKm} km (~${roi.approxAreaKm2} km², ~${roi.estWidthPx}×${roi.estHeightPx} px em 10 m)` +
         (warnLarge
-          ? "<br><small>Área extensa: verifique se não excede o limite de 20 Mpx no navegador.</small>"
+          ? "<br><small>Área extensa: cenas acima de 25 Mpx serão divididas automaticamente em blocos menores para caber na memória do navegador.</small>"
           : "");
 
       elS2SearchBtn.disabled = false;
@@ -1232,6 +1232,7 @@
 
     const clipToPolygon = elS2ClipPoly.checked;
     let okCount = 0;
+    let importedFilesCount = 0;
     const errors = [];
 
     try {
@@ -1241,10 +1242,18 @@
         const spanPct = 100 / scenesToDownload.length;
 
         try {
-          const res = await global.SentinelDownloader.downloadSceneAsGeoTiff(
+          await global.SentinelDownloader.downloadSceneAsGeoTiff(
             scene,
             state.roi,
-            { clipToPolygon, ensureProjDef },
+            {
+              clipToPolygon,
+              ensureProjDef,
+              onBlockReady: (blockRes) => {
+                triggerBlobDownload(blockRes.blob, blockRes.fileName);
+                addLoadedFile(blockRes.file, "sentinel", blockRes.blob);
+                importedFilesCount++;
+              },
+            },
             (frac, msg) => {
               setS2DownloadProgress(
                 basePct + spanPct * frac,
@@ -1253,8 +1262,6 @@
             }
           );
 
-          triggerBlobDownload(res.blob, res.fileName);
-          addLoadedFile(res.file, "sentinel", res.blob);
           okCount++;
         } catch (err) {
           errors.push(`${scene.dateStr} (${scene.mgrsTile}): ${err.message || err}`);
@@ -1264,15 +1271,19 @@
       if (okCount > 0 && errors.length === 0) {
         setS2DownloadProgress(100, "Download e importação concluídos!");
         elS2DlStatus.className = "status-box ok";
+        const filesNote =
+          importedFilesCount > okCount
+            ? ` (${importedFilesCount} blocos GeoTIFF gerados automaticamente para não exceder a memória)`
+            : "";
         elS2DlStatus.textContent =
           okCount === 1
-            ? "Cena salva no seu computador e importada automaticamente! Selecione o modelo e clique em Gerar Bordas."
-            : `${okCount} cenas salvas no seu computador e importadas automaticamente! Selecione o modelo e clique em Gerar Bordas.`;
+            ? `Cena salva no seu computador e importada automaticamente!${filesNote} Selecione o modelo e clique em Gerar Bordas.`
+            : `${okCount} cenas salvas no seu computador e importadas automaticamente!${filesNote} Selecione o modelo e clique em Gerar Bordas.`;
         elRunStatus.className = "status-box ok";
-        elRunStatus.textContent = `${state.files.length} imagem(ns) pronta(s) na fila. Escolha o modelo ao lado e clique em Gerar Bordas.`;
+        elRunStatus.textContent = `${state.files.length} imagem(ns) pronta(s) na fila. Escolha o modelo e clique em Gerar Bordas.`;
       } else if (okCount > 0) {
         elS2DlStatus.className = "status-box warn";
-        elS2DlStatus.textContent = `${okCount} cena(s) importada(s), mas houve erro em ${errors.length}: ${errors.join(" | ")}`;
+        elS2DlStatus.textContent = `${okCount} cena(s) (${importedFilesCount} arquivo(s)) importada(s), mas houve erro em ${errors.length}: ${errors.join(" | ")}`;
       } else {
         elS2DlStatus.className = "status-box err";
         elS2DlStatus.textContent = `Falha no download: ${errors.join(" | ")}`;
@@ -1552,6 +1563,28 @@
     elProgressLabel.textContent = msg;
   }
 
+  async function readGeoTiffSwir6(file) {
+    const buf = await file.arrayBuffer();
+    const tiff = await GeoTIFF.fromArrayBuffer(buf);
+    const image = await tiff.getImage();
+    const width = image.getWidth();
+    const height = image.getHeight();
+    const nBands = image.getSamplesPerPixel();
+    const gdalXml = image.fileDirectory ? image.fileDirectory.GDAL_METADATA : null;
+    const descs = parseGdalDescriptions(gdalXml, nBands);
+    const { indices, message: bandMsg } = resolveSwir6BandIndices(nBands, descs);
+
+    const bandArrays = await image.readRasters({ samples: indices, interleave: false });
+    const { hwc, nodata, scaleLabel } = normalizeReflectance(bandArrays, width, height);
+    const gt = extractGeoTransform(image);
+    const gk = image.getGeoKeys() || {};
+    const srcEpsg = gk.ProjectedCSTypeGeoKey && gk.ProjectedCSTypeGeoKey !== 32767
+      ? gk.ProjectedCSTypeGeoKey
+      : (gk.GeographicTypeGeoKey || 4326);
+
+    return { width, height, hwc, nodata, gt, srcEpsg, bandMsg, scaleLabel };
+  }
+
   elRunBtn.addEventListener("click", async () => {
     if (state.files.length === 0) return;
     elRunBtn.disabled = true;
@@ -1587,18 +1620,8 @@
 
         try {
           setProgress(basePct, `[${idx + 1}/${state.files.length}] Lendo ${file.name}...`);
-          const buf = await file.arrayBuffer();
-          const tiff = await GeoTIFF.fromArrayBuffer(buf);
-          const image = await tiff.getImage();
-          const width = image.getWidth();
-          const height = image.getHeight();
-          const nBands = image.getSamplesPerPixel();
-          const gdalXml = image.fileDirectory ? image.fileDirectory.GDAL_METADATA : null;
-          const descs = parseGdalDescriptions(gdalXml, nBands);
-          const { indices, message: bandMsg } = resolveSwir6BandIndices(nBands, descs);
-
-          const bandArrays = await image.readRasters({ samples: indices, interleave: false });
-          const { hwc, nodata, scaleLabel } = normalizeReflectance(bandArrays, width, height);
+          const { width, height, hwc, nodata, gt, srcEpsg, bandMsg, scaleLabel } =
+            await readGeoTiffSwir6(file);
 
           const prob = await predictSceneChunked(session, hwc, nodata, width, height, (frac) => {
             setProgress(
@@ -1615,11 +1638,6 @@
           mask = filterConnectedComponents(mask, width, height, minAreaPx, minRelFrac);
 
           const polygonsPx = vectorizeMaskToPolygons(mask, width, height);
-          const gt = extractGeoTransform(image);
-          const gk = image.getGeoKeys() || {};
-          const srcEpsg = gk.ProjectedCSTypeGeoKey && gk.ProjectedCSTypeGeoKey !== 32767
-            ? gk.ProjectedCSTypeGeoKey
-            : (gk.GeographicTypeGeoKey || 4326);
 
           const vec = buildGeoJsonAndMetrics(polygonsPx, gt, srcEpsg, stem, modelKey);
           const elapsed = Number(((performance.now() - t0) / 1000).toFixed(2));

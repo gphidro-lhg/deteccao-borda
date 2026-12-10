@@ -943,18 +943,138 @@
     return scene && scene.boaOffsetApplied ? 1000 : 0;
   }
 
+  function tightenWindowToPolygons(tilePolygonsPx, col0, row0, col1, row1) {
+    if (!Array.isArray(tilePolygonsPx) || tilePolygonsPx.length === 0) {
+      return { col0, row0, col1, row1 };
+    }
+    let minC = Infinity;
+    let maxC = -Infinity;
+    let minR = Infinity;
+    let maxR = -Infinity;
+
+    for (const poly of tilePolygonsPx) {
+      const rings = [poly.outer, ...(poly.holes || [])];
+      let pMinR = row1 - 1;
+      let pMaxR = row0;
+      let hasExtent = false;
+      for (const pt of poly.outer) {
+        if (pt[1] < pMinR) pMinR = pt[1];
+        if (pt[1] > pMaxR) pMaxR = pt[1];
+        hasExtent = true;
+      }
+      if (!hasExtent) continue;
+
+      const rStart = Math.max(row0, Math.floor(pMinR));
+      const rEnd = Math.min(row1 - 1, Math.ceil(pMaxR));
+
+      for (let row = rStart; row <= rEnd; row++) {
+        const y = row + 0.5;
+        const xs = [];
+        for (const ring of rings) {
+          for (let i = 0; i < ring.length - 1; i++) {
+            const x1 = ring[i][0];
+            const y1 = ring[i][1];
+            const x2 = ring[i + 1][0];
+            const y2 = ring[i + 1][1];
+            if ((y1 <= y && y2 > y) || (y2 <= y && y1 > y)) {
+              xs.push(x1 + ((y - y1) * (x2 - x1)) / (y2 - y1));
+            }
+          }
+        }
+        if (xs.length < 2) continue;
+        xs.sort((a, b) => a - b);
+        for (let k = 0; k + 1 < xs.length; k += 2) {
+          const span0 = Math.max(col0, Math.ceil(xs[k] - 0.5));
+          const span1 = Math.min(col1 - 1, Math.floor(xs[k + 1] - 0.5));
+          if (span0 <= span1) {
+            if (span0 < minC) minC = span0;
+            if (span1 > maxC) maxC = span1;
+            if (row < minR) minR = row;
+            if (row > maxR) maxR = row;
+          }
+        }
+      }
+    }
+
+    if (minC > maxC || minR > maxR) return null;
+
+    const tc0 = Math.max(col0, minC & ~1);
+    const tr0 = Math.max(row0, minR & ~1);
+    const tc1 = Math.min(col1, (maxC + 2) & ~1);
+    const tr1 = Math.min(row1, (maxR + 2) & ~1);
+    if (tc1 <= tc0 || tr1 <= tr0) return null;
+    return { col0: tc0, row0: tr0, col1: tc1, row1: tr1 };
+  }
+
+  function computeSubtileBlocks(col0, row0, col1, row1, maxBlockPixels, tilePolygonsPx, clipToPolygon) {
+    let base = { col0, row0, col1, row1 };
+    if (clipToPolygon && Array.isArray(tilePolygonsPx) && tilePolygonsPx.length > 0) {
+      base = tightenWindowToPolygons(tilePolygonsPx, col0, row0, col1, row1);
+      if (!base) return [];
+    }
+
+    const outW = base.col1 - base.col0;
+    const outH = base.row1 - base.row0;
+    if (outW <= 0 || outH <= 0) return [];
+    if (outW * outH <= maxBlockPixels) return [base];
+
+    const targetSide = Math.max(2, Math.floor(Math.sqrt(maxBlockPixels)) & ~1);
+    let nCols = Math.max(1, Math.ceil(outW / targetSide));
+    let nRows = Math.max(1, Math.ceil(outH / targetSide));
+
+    while ((Math.ceil(outW / nCols) + 2) * (Math.ceil(outH / nRows) + 2) > maxBlockPixels) {
+      if (outW / nCols >= outH / nRows) nCols++;
+      else nRows++;
+    }
+
+    const colEdges = [base.col0];
+    for (let c = 1; c < nCols; c++) {
+      let edge = (base.col0 + Math.round((c * outW) / nCols)) & ~1;
+      if (edge <= colEdges[colEdges.length - 1]) edge = colEdges[colEdges.length - 1] + 2;
+      if (edge < base.col1) colEdges.push(edge);
+    }
+    if (colEdges[colEdges.length - 1] !== base.col1) colEdges.push(base.col1);
+
+    const rowEdges = [base.row0];
+    for (let r = 1; r < nRows; r++) {
+      let edge = (base.row0 + Math.round((r * outH) / nRows)) & ~1;
+      if (edge <= rowEdges[rowEdges.length - 1]) edge = rowEdges[rowEdges.length - 1] + 2;
+      if (edge < base.row1) rowEdges.push(edge);
+    }
+    if (rowEdges[rowEdges.length - 1] !== base.row1) rowEdges.push(base.row1);
+
+    const blocks = [];
+    for (let ri = 0; ri < rowEdges.length - 1; ri++) {
+      for (let ci = 0; ci < colEdges.length - 1; ci++) {
+        let cell = {
+          col0: colEdges[ci],
+          row0: rowEdges[ri],
+          col1: colEdges[ci + 1],
+          row1: rowEdges[ri + 1],
+        };
+        if (cell.col1 <= cell.col0 || cell.row1 <= cell.row0) continue;
+        if (clipToPolygon && Array.isArray(tilePolygonsPx) && tilePolygonsPx.length > 0) {
+          cell = tightenWindowToPolygons(tilePolygonsPx, cell.col0, cell.row0, cell.col1, cell.row1);
+          if (!cell) continue;
+        }
+        blocks.push(cell);
+      }
+    }
+    return blocks;
+  }
+
   async function downloadSceneAsGeoTiff(scene, roi, options = {}, onProgress) {
     if (typeof GeoTIFF === "undefined" || typeof proj4 === "undefined") {
       throw new Error("Bibliotecas GeoTIFF.js ou Proj4js não estão carregadas.");
     }
     const clipToPolygon = options.clipToPolygon !== false;
-    const maxPixels = Number(options.maxPixels || 20000000);
+    const maxBlockPixels = Number(options.maxBlockPixels || 25000000);
     const ensureProjDef = options.ensureProjDef;
     if (typeof ensureProjDef !== "function") {
       throw new Error("Função ensureProjDef é obrigatória para reprojeção do polígono.");
     }
 
-    if (onProgress) onProgress(0.05, "Lendo metadados espaciais da cena Sentinel-2...");
+    if (onProgress) onProgress(0.03, "Lendo metadados espaciais da cena Sentinel-2...");
 
     const redTiff = await GeoTIFF.fromUrl(scene.assets.red.href);
     const redImg = await redTiff.getImage();
@@ -975,7 +1095,7 @@
 
     const utmCrs = ensureProjDef(epsg);
 
-    // Projetar vértices do polígono (EPSG:4326 -> UTM da cena)
+    // Projetar vértices do polígono (EPSG:4326 -> UTM -> pixels do tile)
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -994,41 +1114,40 @@
       return { outer, holes };
     });
 
-    // Converter bbox UTM para janela de pixels 10 m e alinhar com grade par (20 m SWIR sem deslocamento sub-pixel)
-    let col0 = Math.floor((minX - origin[0]) / rx);
-    let col1 = Math.ceil((maxX - origin[0]) / rx);
-    let row0 = Math.floor((origin[1] - maxY) / ry);
-    let row1 = Math.ceil((origin[1] - minY) / ry);
+    const tilePolygonsPx = projPolygons.map((poly) => ({
+      outer: poly.outer.map(([ux, uy]) => [(ux - origin[0]) / rx, (origin[1] - uy) / ry]),
+      holes: poly.holes.map((h) =>
+        h.map(([ux, uy]) => [(ux - origin[0]) / rx, (origin[1] - uy) / ry])
+      ),
+    }));
 
-    col0 = Math.max(0, col0);
-    row0 = Math.max(0, row0);
-    col1 = Math.min(tileW, col1);
-    row1 = Math.min(tileH, row1);
+    // Converter bbox UTM para janela de pixels 10 m alinhada com grade par (20 m SWIR sem deslocamento)
+    let col0 = Math.max(0, Math.floor((minX - origin[0]) / rx)) & ~1;
+    let row0 = Math.max(0, Math.floor((origin[1] - maxY) / ry)) & ~1;
+    let col1 = Math.min(tileW, (Math.min(tileW, Math.ceil((maxX - origin[0]) / rx)) + 1) & ~1);
+    let row1 = Math.min(tileH, (Math.min(tileH, Math.ceil((origin[1] - minY) / ry)) + 1) & ~1);
 
-    col0 = col0 & ~1;
-    row0 = row0 & ~1;
-    col1 = Math.min(tileW, (col1 + 1) & ~1);
-    row1 = Math.min(tileH, (row1 + 1) & ~1);
-
-    const outW = col1 - col0;
-    const outH = row1 - row0;
-
-    if (outW <= 0 || outH <= 0) {
+    if (col1 <= col0 || row1 <= row0) {
       throw new Error(
         `O polígono (${roi.name}) não intersecta a área útil da cena ${scene.id} (${scene.mgrsTile}).`
       );
     }
-    if (outW * outH > maxPixels) {
+
+    const blocks = computeSubtileBlocks(
+      col0,
+      row0,
+      col1,
+      row1,
+      maxBlockPixels,
+      tilePolygonsPx,
+      clipToPolygon
+    );
+
+    if (blocks.length === 0) {
       throw new Error(
-        `Área recortada muito grande (${outW}×${outH} px = ${(outW * outH / 1e6).toFixed(1)} Mpx; ` +
-          `limite no navegador: ${(maxPixels / 1e6).toFixed(0)} Mpx). Reduza o polígono ou divida a área de estudo em partes menores.`
+        `O polígono (${roi.name}) não possui interseção válida dentro da cena ${scene.id} (${scene.mgrsTile}).`
       );
     }
-
-    const cropOriginX = origin[0] + col0 * rx;
-    const cropOriginY = origin[1] - row0 * ry;
-    const win10 = [col0, row0, col1, row1];
-    const win20 = [Math.floor(col0 / 2), Math.floor(row0 / 2), Math.ceil(col1 / 2), Math.ceil(row1 / 2)];
 
     const bandSpecs = [
       { key: "red", code: "B4", is20m: false },
@@ -1039,109 +1158,164 @@
       { key: "swir22", code: "B12", is20m: true },
     ];
 
-    const bandArrays = [];
-    const nPix = outW * outH;
+    if (onProgress) {
+      onProgress(
+        0.06,
+        blocks.length > 1
+          ? `Cena extensa: dividindo em ${blocks.length} blocos (≤ ${(maxBlockPixels / 1e6).toFixed(0)} Mpx cada) e abrindo bandas...`
+          : "Abrindo arquivos das 6 bandas Sentinel-2..."
+      );
+    }
 
-    for (let i = 0; i < bandSpecs.length; i++) {
-      const spec = bandSpecs[i];
-      const frac = 0.1 + (0.75 * i) / bandSpecs.length;
-      if (onProgress) {
-        onProgress(frac, `Baixando banda ${spec.code} (${i + 1}/6) — ${outW}×${outH} px...`);
-      }
+    // Abrir descritores COG uma vez por cena e reutilizar entre os blocos
+    const bandImgs = { red: redImg };
+    for (const spec of bandSpecs) {
+      if (spec.key === "red") continue;
+      const tiff = await GeoTIFF.fromUrl(scene.assets[spec.key].href);
+      bandImgs[spec.key] = await tiff.getImage();
+    }
 
-      const asset = scene.assets[spec.key];
-      let raw;
-      if (spec.key === "red") {
-        const rasters = await redImg.readRasters({ window: win10, samples: [0], interleave: false });
-        raw = rasters[0];
-      } else {
-        const tiff = await GeoTIFF.fromUrl(asset.href);
-        const img = await tiff.getImage();
+    const safeTile = sanitizeStem(scene.mgrsTile || "TILE");
+    const results = [];
+
+    for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+      const blk = blocks[bIdx];
+      const bW = blk.col1 - blk.col0;
+      const bH = blk.row1 - blk.row0;
+      const nPix = bW * bH;
+      const cropOriginX = origin[0] + blk.col0 * rx;
+      const cropOriginY = origin[1] - blk.row0 * ry;
+      const win10 = [blk.col0, blk.row0, blk.col1, blk.row1];
+      const win20 = [
+        Math.floor(blk.col0 / 2),
+        Math.floor(blk.row0 / 2),
+        Math.ceil(blk.col1 / 2),
+        Math.ceil(blk.row1 / 2),
+      ];
+
+      const blockStartFrac = 0.08 + (0.92 * bIdx) / blocks.length;
+      const blockSpanFrac = 0.92 / blocks.length;
+      const partTag = blocks.length > 1 ? `[Bloco ${bIdx + 1}/${blocks.length}] ` : "";
+
+      const bandArrays = [];
+      for (let i = 0; i < bandSpecs.length; i++) {
+        const spec = bandSpecs[i];
+        if (onProgress) {
+          onProgress(
+            blockStartFrac + blockSpanFrac * (0.82 * (i / bandSpecs.length)),
+            `${partTag}Baixando banda ${spec.code} (${i + 1}/6) — ${bW}×${bH} px...`
+          );
+        }
+
+        const asset = scene.assets[spec.key];
+        const img = bandImgs[spec.key];
         const rasters = spec.is20m
           ? await img.readRasters({
               window: win20,
-              width: outW,
-              height: outH,
+              width: bW,
+              height: bH,
               resampleMethod: "bilinear",
               samples: [0],
               interleave: false,
             })
           : await img.readRasters({ window: win10, samples: [0], interleave: false });
-        raw = rasters[0];
+        const raw = rasters[0];
+
+        const dnOffset = computeBoaDnOffset(asset, scene);
+        const u16 = new Uint16Array(nPix);
+        for (let p = 0; p < nPix; p++) {
+          const v = raw[p];
+          if (!Number.isFinite(v) || v <= 0) {
+            u16[p] = 0;
+          } else if (dnOffset > 0) {
+            const adj = Math.round(v) - dnOffset;
+            u16[p] = adj <= 0 ? 1 : adj > 65535 ? 65535 : adj;
+          } else {
+            const r = Math.round(v);
+            u16[p] = r > 65535 ? 65535 : r;
+          }
+        }
+        bandArrays.push(u16);
       }
 
-      const dnOffset = computeBoaDnOffset(asset, scene);
-      const u16 = new Uint16Array(nPix);
+      if (onProgress) {
+        onProgress(
+          blockStartFrac + blockSpanFrac * 0.88,
+          `${partTag}Recortando pelo polígono e empacotando GeoTIFF...`
+        );
+      }
+
+      // Propagar nodata da faixa 10m para bandas 20m reamostradas
       for (let p = 0; p < nPix; p++) {
-        const v = raw[p];
-        if (!Number.isFinite(v) || v <= 0) {
-          u16[p] = 0;
-        } else if (dnOffset > 0) {
-          const adj = Math.round(v) - dnOffset;
-          u16[p] = adj <= 0 ? 1 : adj > 65535 ? 65535 : adj;
-        } else {
-          const r = Math.round(v);
-          u16[p] = r > 65535 ? 65535 : r;
+        if (
+          bandArrays[0][p] === 0 &&
+          bandArrays[1][p] === 0 &&
+          bandArrays[2][p] === 0 &&
+          bandArrays[3][p] === 0
+        ) {
+          bandArrays[4][p] = 0;
+          bandArrays[5][p] = 0;
         }
       }
-      bandArrays.push(u16);
-    }
 
-    if (onProgress) onProgress(0.88, "Recortando pelo polígono e empacotando GeoTIFF...");
-
-    // Propagar nodata da faixa 10m para bandas 20m reamostradas
-    for (let p = 0; p < nPix; p++) {
-      if (
-        bandArrays[0][p] === 0 &&
-        bandArrays[1][p] === 0 &&
-        bandArrays[2][p] === 0 &&
-        bandArrays[3][p] === 0
-      ) {
-        bandArrays[4][p] = 0;
-        bandArrays[5][p] = 0;
-      }
-    }
-
-    if (clipToPolygon) {
-      const polygonsPx = projPolygons.map((poly) => ({
-        outer: poly.outer.map(([ux, uy]) => [(ux - cropOriginX) / rx, (cropOriginY - uy) / ry]),
-        holes: poly.holes.map((h) =>
-          h.map(([ux, uy]) => [(ux - cropOriginX) / rx, (cropOriginY - uy) / ry])
-        ),
-      }));
-      const clipMask = rasterizePolygonsPx(polygonsPx, outW, outH);
-      for (let p = 0; p < nPix; p++) {
-        if (!clipMask[p]) {
-          for (let b = 0; b < 6; b++) bandArrays[b][p] = 0;
+      if (clipToPolygon) {
+        const polygonsBlockPx = projPolygons.map((poly) => ({
+          outer: poly.outer.map(([ux, uy]) => [(ux - cropOriginX) / rx, (cropOriginY - uy) / ry]),
+          holes: poly.holes.map((h) =>
+            h.map(([ux, uy]) => [(ux - cropOriginX) / rx, (cropOriginY - uy) / ry])
+          ),
+        }));
+        const clipMask = rasterizePolygonsPx(polygonsBlockPx, bW, bH);
+        for (let p = 0; p < nPix; p++) {
+          if (!clipMask[p]) {
+            for (let b = 0; b < 6; b++) bandArrays[b][p] = 0;
+          }
         }
       }
+
+      const tiffBuffer = encodeGeoTiffUint16Planar(bandArrays, bW, bH, {
+        originX: cropOriginX,
+        originY: cropOriginY,
+        pixelSizeX: rx,
+        pixelSizeY: ry,
+        epsg,
+        bandNames: DEFAULT_BAND_NAMES,
+      });
+
+      const fileName =
+        blocks.length === 1
+          ? `${roi.name}_${scene.dateStr}_${safeTile}_SWIR6.tif`
+          : `${roi.name}_${scene.dateStr}_${safeTile}_p${bIdx + 1}de${blocks.length}_SWIR6.tif`;
+      const blob = new Blob([tiffBuffer], { type: "image/tiff" });
+      const file = new File([blob], fileName, { type: "image/tiff" });
+
+      const blockRes = {
+        file,
+        blob,
+        fileName,
+        width: bW,
+        height: bH,
+        epsg,
+        sizeBytes: tiffBuffer.byteLength,
+        partIndex: bIdx + 1,
+        totalParts: blocks.length,
+      };
+      if (typeof options.onBlockReady === "function") {
+        await options.onBlockReady(blockRes);
+      }
+      results.push(blockRes);
     }
 
-    const tiffBuffer = encodeGeoTiffUint16Planar(bandArrays, outW, outH, {
-      originX: cropOriginX,
-      originY: cropOriginY,
-      pixelSizeX: rx,
-      pixelSizeY: ry,
-      epsg,
-      bandNames: DEFAULT_BAND_NAMES,
-    });
+    if (onProgress) {
+      onProgress(
+        1.0,
+        results.length === 1
+          ? `GeoTIFF pronto: ${results[0].fileName}`
+          : `${results.length} blocos GeoTIFF prontos!`
+      );
+    }
 
-    const safeTile = sanitizeStem(scene.mgrsTile || "TILE");
-    const fileName = `${roi.name}_${scene.dateStr}_${safeTile}_SWIR6.tif`;
-    const blob = new Blob([tiffBuffer], { type: "image/tiff" });
-    const file = new File([blob], fileName, { type: "image/tiff" });
-
-    if (onProgress) onProgress(1.0, `GeoTIFF pronto: ${fileName}`);
-
-    return {
-      file,
-      blob,
-      fileName,
-      width: outW,
-      height: outH,
-      epsg,
-      sizeBytes: tiffBuffer.byteLength,
-    };
+    return results;
   }
 
   const exported = {
@@ -1152,6 +1326,8 @@
     buildRoiSamplePoints,
     computeUnionCoveragePct,
     computeMinimumCover,
+    tightenWindowToPolygons,
+    computeSubtileBlocks,
     searchSentinel2Scenes,
     rasterizePolygonsPx,
     encodeGeoTiffUint16Planar,
