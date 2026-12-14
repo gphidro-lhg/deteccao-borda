@@ -1148,10 +1148,17 @@
       state.roi = roi;
 
       const warnLarge = roi.estWidthPx > 3500 || roi.estHeightPx > 3500;
+      const est = global.SentinelDownloader.estimateDownloadSizeMb
+        ? global.SentinelDownloader.estimateDownloadSizeMb(roi)
+        : null;
+      const estTxt = est
+        ? `<br>Volume est. por cobertura completa: ~${est.downloadMb} MB download AWS (~${est.tiffMb} MB GeoTIFF local)`
+        : "";
       elPolyInfo.className = warnLarge ? "status-box warn" : "status-box ok";
       elPolyInfo.innerHTML =
         `<strong>${escapeHtml(roi.fileName)}</strong> (${roi.polygons.length} polígono(s))<br>` +
         `Dimensões aprox.: ${roi.approxWidthKm} × ${roi.approxHeightKm} km (~${roi.approxAreaKm2} km², ~${roi.estWidthPx}×${roi.estHeightPx} px em 10 m)` +
+        estTxt +
         (warnLarge
           ? "<br><small>Área extensa: cenas acima de 25 Mpx serão divididas automaticamente em blocos menores para caber na memória do navegador.</small>"
           : "");
@@ -1198,11 +1205,15 @@
 
   function updateSelectedScenesBtn() {
     const n = state.selectedSceneIds.size;
-    elS2DownloadSelectedBtn.disabled = state.isDownloadingS2 || n === 0;
-    elS2DownloadSelectedBtn.textContent =
-      n > 0 ? `Baixar e Importar Selecionadas (${n})` : "Baixar e Importar Selecionadas";
-
     const selectedScenes = state.s2Scenes.filter((s) => state.selectedSceneIds.has(s.id));
+    elS2DownloadSelectedBtn.disabled = state.isDownloadingS2 || n === 0;
+    if (n > 0 && state.roi && global.SentinelDownloader && global.SentinelDownloader.estimateDownloadSizeMb) {
+      const est = global.SentinelDownloader.estimateDownloadSizeMb(state.roi, selectedScenes);
+      elS2DownloadSelectedBtn.textContent = `Baixar e Importar Selecionadas (${n} · ~${est.downloadMb} MB)`;
+    } else {
+      elS2DownloadSelectedBtn.textContent =
+        n > 0 ? `Baixar e Importar Selecionadas (${n})` : "Baixar e Importar Selecionadas";
+    }
     const unionPct =
       global.SentinelDownloader && state.s2NSamples > 0
         ? global.SentinelDownloader.computeUnionCoveragePct(selectedScenes, state.s2NSamples)
@@ -1662,7 +1673,15 @@
     const descs = parseGdalDescriptions(gdalXml, nBands);
     const { indices, message: bandMsg } = resolveSwir6BandIndices(nBands, descs);
 
-    const bandArrays = await image.readRasters({ samples: indices, interleave: false });
+    const pool =
+      global.SentinelDownloader && global.SentinelDownloader.getGeoTiffPool
+        ? global.SentinelDownloader.getGeoTiffPool()
+        : null;
+    const bandArrays = await image.readRasters({
+      samples: indices,
+      interleave: false,
+      ...(pool ? { pool } : {}),
+    });
     const { hwc, nodata, scaleLabel } = normalizeReflectance(bandArrays, width, height);
     const gt = extractGeoTransform(image);
     const gk = image.getGeoKeys() || {};

@@ -5,6 +5,51 @@
   const STAC_SEARCH_URL = "https://earth-search.aws.element84.com/v1/search";
   const DEFAULT_BAND_NAMES = ["B4", "B3", "B2", "B8", "B11", "B12"];
   const REQUIRED_ASSETS = ["red", "green", "blue", "nir", "swir16", "swir22"];
+  // Blocos HTTP Range de 1 MB (reduz ~16x o número de requisições por tile COG 1024x1024) e cache ampliado
+  const COG_SOURCE_OPTS = { blockSize: 1048576, cacheSize: 250 };
+
+  let sharedDecoderPool = undefined;
+  function getGeoTiffPool() {
+    if (sharedDecoderPool !== undefined) return sharedDecoderPool;
+    try {
+      if (typeof GeoTIFF !== "undefined" && typeof GeoTIFF.Pool === "function") {
+        const hw =
+          typeof navigator !== "undefined" && Number(navigator.hardwareConcurrency) > 0
+            ? Number(navigator.hardwareConcurrency)
+            : 4;
+        sharedDecoderPool = new GeoTIFF.Pool(Math.max(2, Math.min(6, hw)));
+        return sharedDecoderPool;
+      }
+    } catch (_) {
+      // Fallback silencioso para descompressão na thread principal
+    }
+    sharedDecoderPool = null;
+    return null;
+  }
+
+  function estimateDownloadSizeMb(roi, scenes = null) {
+    if (!roi || !roi.estWidthPx || !roi.estHeightPx) {
+      return { downloadMb: 0, tiffMb: 0 };
+    }
+    const bboxPixels = roi.estWidthPx * roi.estHeightPx;
+    // COGs deflate (4 bandas 10m + 2 bandas 20m = 4.5 canais equivalentes 10m, ~1.4 B/px comprimido + folga de blocos COG)
+    const bytesCompressedPerPx = 7.0;
+    const bytesTiffPerPx = 12.0; // 6 bandas Uint16 descompactadas
+
+    let factor = 1.0;
+    if (Array.isArray(scenes) && scenes.length > 0) {
+      let sumCov = 0;
+      for (const s of scenes) {
+        sumCov += Math.max(0.15, Math.min(1.0, Number(s.coveragePct || 100) / 100));
+      }
+      factor = Math.max(0.2, sumCov);
+    }
+
+    return {
+      downloadMb: Math.max(1, Math.round((bboxPixels * bytesCompressedPerPx * factor) / 1e6)),
+      tiffMb: Math.max(1, Math.round((bboxPixels * bytesTiffPerPx * factor) / 1e6)),
+    };
+  }
 
   function sanitizeStem(name) {
     const base = String(name || "poligono")
@@ -1080,7 +1125,7 @@
 
     if (onProgress) onProgress(0.03, "Lendo metadados espaciais da cena Sentinel-2...");
 
-    const redTiff = await GeoTIFF.fromUrl(scene.assets.red.href);
+    const redTiff = await GeoTIFF.fromUrl(scene.assets.red.href, COG_SOURCE_OPTS);
     const redImg = await redTiff.getImage();
     const tileW = redImg.getWidth();
     const tileH = redImg.getHeight();
@@ -1171,14 +1216,18 @@
       );
     }
 
-    // Abrir descritores COG uma vez por cena e reutilizar entre os blocos
+    // Abrir os demais 5 descritores COG em paralelo e reutilizar entre os blocos
     const bandImgs = { red: redImg };
-    for (const spec of bandSpecs) {
-      if (spec.key === "red") continue;
-      const tiff = await GeoTIFF.fromUrl(scene.assets[spec.key].href);
-      bandImgs[spec.key] = await tiff.getImage();
-    }
+    await Promise.all(
+      bandSpecs
+        .filter((spec) => spec.key !== "red")
+        .map(async (spec) => {
+          const tiff = await GeoTIFF.fromUrl(scene.assets[spec.key].href, COG_SOURCE_OPTS);
+          bandImgs[spec.key] = await tiff.getImage();
+        })
+    );
 
+    const pool = getGeoTiffPool();
     const safeTile = sanitizeStem(scene.mgrsTile || "TILE");
     const results = [];
 
@@ -1201,46 +1250,62 @@
       const blockSpanFrac = 0.92 / blocks.length;
       const partTag = blocks.length > 1 ? `[Bloco ${bIdx + 1}/${blocks.length}] ` : "";
 
-      const bandArrays = [];
-      for (let i = 0; i < bandSpecs.length; i++) {
-        const spec = bandSpecs[i];
-        if (onProgress) {
-          onProgress(
-            blockStartFrac + blockSpanFrac * (0.82 * (i / bandSpecs.length)),
-            `${partTag}Baixando banda ${spec.code} (${i + 1}/6) — ${bW}×${bH} px...`
-          );
-        }
-
-        const asset = scene.assets[spec.key];
-        const img = bandImgs[spec.key];
-        const rasters = spec.is20m
-          ? await img.readRasters({
-              window: win20,
-              width: bW,
-              height: bH,
-              resampleMethod: "bilinear",
-              samples: [0],
-              interleave: false,
-            })
-          : await img.readRasters({ window: win10, samples: [0], interleave: false });
-        const raw = rasters[0];
-
-        const dnOffset = computeBoaDnOffset(asset, scene);
-        const u16 = new Uint16Array(nPix);
-        for (let p = 0; p < nPix; p++) {
-          const v = raw[p];
-          if (!Number.isFinite(v) || v <= 0) {
-            u16[p] = 0;
-          } else if (dnOffset > 0) {
-            const adj = Math.round(v) - dnOffset;
-            u16[p] = adj <= 0 ? 1 : adj > 65535 ? 65535 : adj;
-          } else {
-            const r = Math.round(v);
-            u16[p] = r > 65535 ? 65535 : r;
-          }
-        }
-        bandArrays.push(u16);
+      if (onProgress) {
+        onProgress(
+          blockStartFrac,
+          `${partTag}Baixando 6 bandas em paralelo (${bW}×${bH} px)...`
+        );
       }
+
+      let finishedBands = 0;
+      const bandArrays = await Promise.all(
+        bandSpecs.map(async (spec) => {
+          const asset = scene.assets[spec.key];
+          const img = bandImgs[spec.key];
+          const readOpts = spec.is20m
+            ? {
+                window: win20,
+                width: bW,
+                height: bH,
+                resampleMethod: "bilinear",
+                samples: [0],
+                interleave: false,
+                ...(pool ? { pool } : {}),
+              }
+            : {
+                window: win10,
+                samples: [0],
+                interleave: false,
+                ...(pool ? { pool } : {}),
+              };
+          const rasters = await img.readRasters(readOpts);
+          const raw = rasters[0];
+
+          const dnOffset = computeBoaDnOffset(asset, scene);
+          const u16 = new Uint16Array(nPix);
+          for (let p = 0; p < nPix; p++) {
+            const v = raw[p];
+            if (!Number.isFinite(v) || v <= 0) {
+              u16[p] = 0;
+            } else if (dnOffset > 0) {
+              const adj = Math.round(v) - dnOffset;
+              u16[p] = adj <= 0 ? 1 : adj > 65535 ? 65535 : adj;
+            } else {
+              const r = Math.round(v);
+              u16[p] = r > 65535 ? 65535 : r;
+            }
+          }
+
+          finishedBands++;
+          if (onProgress) {
+            onProgress(
+              blockStartFrac + blockSpanFrac * (0.84 * (finishedBands / bandSpecs.length)),
+              `${partTag}Banda ${spec.code} concluída (${finishedBands}/6) — ${bW}×${bH} px`
+            );
+          }
+          return u16;
+        })
+      );
 
       if (onProgress) {
         onProgress(
@@ -1337,6 +1402,8 @@
     encodeGeoTiffUint16Planar,
     downloadSceneAsGeoTiff,
     computeBoaDnOffset,
+    estimateDownloadSizeMb,
+    getGeoTiffPool,
   };
 
   if (typeof module !== "undefined" && module.exports) {
