@@ -99,7 +99,36 @@
     );
   }
 
-  function normalizeReflectance(bandArrays, width, height) {
+  function parseGdalNoData(image) {
+    if (!image) return null;
+    try {
+      if (typeof image.getGDALNoData === "function") {
+        const val = image.getGDALNoData();
+        if (val !== null && val !== undefined && Number.isFinite(Number(val))) {
+          return Number(val);
+        }
+      }
+    } catch (_) {
+      // Fallback para fileDirectory.GDAL_NODATA
+    }
+    const raw = image.fileDirectory ? image.fileDirectory.GDAL_NODATA : null;
+    if (raw !== null && raw !== undefined && raw !== "") {
+      const parsed = parseFloat(String(raw).trim());
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+  }
+
+  function isExplicitNoData(v, gdalNoData) {
+    return (
+      gdalNoData !== null &&
+      Number.isFinite(gdalNoData) &&
+      gdalNoData !== 0 &&
+      Math.abs(v - gdalNoData) <= 1e-6 * Math.max(1, Math.abs(gdalNoData))
+    );
+  }
+
+  function normalizeReflectance(bandArrays, width, height, gdalNoData = null) {
     const nPix = width * height;
     const sampleStep = Math.max(1, Math.floor((nPix * 6) / 250000));
     const samples = [];
@@ -107,7 +136,9 @@
       const src = bandArrays[b];
       for (let i = 0; i < nPix; i += sampleStep) {
         const v = src[i];
-        if (Number.isFinite(v) && v > 0) samples.push(v);
+        if (Number.isFinite(v) && v > 0 && !isExplicitNoData(v, gdalNoData)) {
+          samples.push(v);
+        }
       }
     }
     let scale = 1.0;
@@ -125,18 +156,33 @@
     const hwc = new Float32Array(nPix * 6);
     const nodata = new Uint8Array(nPix);
     for (let i = 0; i < nPix; i++) {
-      let allZero = true;
+      let isNd = false;
+      let allNonPos = true;
       const base = i * 6;
       for (let b = 0; b < 6; b++) {
-        let v = bandArrays[b][i];
-        if (!Number.isFinite(v)) v = 0;
-        v = v * scale;
-        if (v !== 0) allZero = false;
+        const rawV = bandArrays[b][i];
+        if (!Number.isFinite(rawV) || isExplicitNoData(rawV, gdalNoData)) {
+          isNd = true;
+          hwc[base + b] = 0;
+          continue;
+        }
+        let v = rawV * scale;
+        if (v <= -0.5) {
+          isNd = true;
+          hwc[base + b] = 0;
+          continue;
+        }
+        if (v > 0) allNonPos = false;
         if (v < 0) v = 0;
         else if (v > 1) v = 1;
         hwc[base + b] = v;
       }
-      nodata[i] = allZero ? 1 : 0;
+      if (isNd || allNonPos) {
+        nodata[i] = 1;
+        for (let b = 0; b < 6; b++) hwc[base + b] = 0;
+      } else {
+        nodata[i] = 0;
+      }
     }
     return { hwc, nodata, scaleLabel };
   }
@@ -1682,7 +1728,8 @@
       interleave: false,
       ...(pool ? { pool } : {}),
     });
-    const { hwc, nodata, scaleLabel } = normalizeReflectance(bandArrays, width, height);
+    const gdalNoData = parseGdalNoData(image);
+    const { hwc, nodata, scaleLabel } = normalizeReflectance(bandArrays, width, height, gdalNoData);
     const gt = extractGeoTransform(image);
     const gk = image.getGeoKeys() || {};
     const srcEpsg = gk.ProjectedCSTypeGeoKey && gk.ProjectedCSTypeGeoKey !== 32767
@@ -1753,6 +1800,9 @@
             mask[i] = prob[i] > threshold ? 1 : 0;
           }
           mask = applyCloseOpen3x3(mask, width, height);
+          for (let i = 0; i < mask.length; i++) {
+            if (nodata[i]) mask[i] = 0;
+          }
           mask = filterConnectedComponents(mask, width, height, minAreaPx, minRelFrac);
 
           const polygonsPx = vectorizeMaskToPolygons(mask, width, height);
